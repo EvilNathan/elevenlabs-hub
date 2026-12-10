@@ -1,0 +1,153 @@
+import type {
+  Attempt, BulkResult, LogEntry, PoolToken, Settings, Voice, VoiceModel, VoiceSettings,
+} from './types';
+
+async function jsonOrThrow<T>(res: Response): Promise<T> {
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || data.message || `HTTP ${res.status}`) as Error & { attempts?: Attempt[]; status?: number };
+    err.attempts = data.attempts;
+    err.status = res.status;
+    throw err;
+  }
+  return data as T;
+}
+
+export async function getTokens(): Promise<PoolToken[]> {
+  const data = await jsonOrThrow<{ tokens: PoolToken[] }>(await fetch('/api/tokens'));
+  return data.tokens;
+}
+
+export async function getSettings(): Promise<Settings> {
+  const data = await jsonOrThrow<{ settings: Settings }>(await fetch('/api/settings'));
+  return data.settings;
+}
+
+export async function putSettings(patch: Partial<Settings>): Promise<Settings> {
+  const data = await jsonOrThrow<{ settings: Settings }>(
+    await fetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  );
+  return data.settings;
+}
+
+export async function bulkAddTokens(text: string): Promise<BulkResult & { tokens: PoolToken[] }> {
+  return jsonOrThrow(await fetch('/api/tokens/bulk', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+  }));
+}
+
+export async function patchToken(id: string, patch: { enabled?: boolean; label?: string; reactivate?: boolean }): Promise<PoolToken> {
+  const data = await jsonOrThrow<{ token: PoolToken }>(
+    await fetch(`/api/tokens/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  );
+  return data.token;
+}
+
+export async function deleteToken(id: string): Promise<void> {
+  await jsonOrThrow(await fetch(`/api/tokens/${id}`, { method: 'DELETE' }));
+}
+
+export async function testToken(id: string): Promise<PoolToken> {
+  const data = await jsonOrThrow<{ token: PoolToken }>(await fetch(`/api/tokens/${id}/test`, { method: 'POST' }));
+  return data.token;
+}
+
+export async function refreshAllTokens(): Promise<PoolToken[]> {
+  const data = await jsonOrThrow<{ tokens: PoolToken[] }>(await fetch('/api/tokens/refresh-all', { method: 'POST' }));
+  return data.tokens;
+}
+
+export async function reorderTokens(ids: string[]): Promise<PoolToken[]> {
+  const data = await jsonOrThrow<{ tokens: PoolToken[] }>(
+    await fetch('/api/tokens/reorder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    }),
+  );
+  return data.tokens;
+}
+
+export async function exportTokens(): Promise<{ key: string; label: string; masked: string }[]> {
+  const data = await jsonOrThrow<{ tokens: { key: string; label: string; masked: string }[] }>(await fetch('/api/tokens/export'));
+  return data.tokens;
+}
+
+export async function getVoices(): Promise<Voice[]> {
+  const data = await jsonOrThrow<{ voices: Voice[] }>(await fetch('/api/voices'));
+  return data.voices;
+}
+
+export async function getModels(): Promise<VoiceModel[]> {
+  const data = await jsonOrThrow<{ models: VoiceModel[] }>(await fetch('/api/models'));
+  return data.models;
+}
+
+export async function getServerLogs(): Promise<LogEntry[]> {
+  try {
+    const data = await jsonOrThrow<{ logs: LogEntry[] }>(await fetch('/api/logs'));
+    return data.logs;
+  } catch {
+    return [];
+  }
+}
+
+export interface TtsRequest {
+  voiceId: string;
+  text: string;
+  modelId: string;
+  languageCode: string;
+  outputFormat: string;
+  useCustomSettings: boolean;
+  voiceSettings: VoiceSettings;
+  seed: string;
+  applyTextNormalization: string;
+}
+
+export interface TtsResult {
+  blob: Blob;
+  tokenId: string;
+  tokenMasked: string;
+  attempts: Attempt[];
+  requestId: string;
+  contentType: string;
+}
+
+export async function generateTTS(req: TtsRequest, signal?: AbortSignal): Promise<TtsResult> {
+  const res = await fetch('/api/tts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    signal,
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const err = new Error(data.error || data.message || `HTTP ${res.status}`) as Error & { attempts?: Attempt[]; status?: number };
+    err.attempts = data.attempts;
+    err.status = res.status;
+    throw err;
+  }
+  const blob = await res.blob();
+  let attempts: Attempt[] = [];
+  try {
+    attempts = JSON.parse(decodeURIComponent(res.headers.get('x-attempts') || '[]'));
+  } catch { /* abaikan */ }
+  return {
+    blob,
+    tokenId: res.headers.get('x-token-id') || '',
+    tokenMasked: decodeURIComponent(res.headers.get('x-token-masked') || ''),
+    attempts,
+    requestId: res.headers.get('x-request-id') || '',
+    contentType: res.headers.get('content-type') || 'audio/mpeg',
+  };
+}

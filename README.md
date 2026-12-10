@@ -1,0 +1,133 @@
+# 🎙️ ElevenLabs Hub
+
+Dashboard **Text-to-Speech ElevenLabs** dengan **Token Pool + auto-rotate**:
+
+- **Bulk add API key** — paste banyak key sekaligus (satu per baris / koma / file `.txt` & `.json`), duplikat otomatis dilewati, tiap key divalidasi dan kuotanya diambil dari ElevenLabs.
+- **Auto-switch token** — kalau kredit satu akun habis (`402 quota`), key invalid (`401`), atau kena rate limit (`429`), request **otomatis diteruskan ke token berikutnya** tanpa kamu klik apa-apa. Semua percobaan tercatat di log & riwayat.
+- **Ganti model, bahasa, dan tuning** — Eleven Multilingual v2, Flash v2.5, Turbo, v3, dll (dimuat dari `GET /v1/models`), dropdown bahasa 40+ (memakai `language_code`, kecuali Multilingual v2 yang auto-deteksi dari teks), sliders Stability / Similarity / Style / Speed / Speaker Boost, preset, seed, text normalization, dan format output MP3/WAV/PCM/Opus.
+- **Mode Batch** — teks panjang dipecah per kalimat jadi potongan ≤ batas karakter, di-generate berurutan, tiap potongan boleh beda token. Cocok untuk narasi panjang melebihi sisa kredit satu akun.
+- **Voice picker** — semua suara dari akun kamu (`GET /v1/voices`), bisa dicari (nama/bahasa/aksen/gender), ada tombol preview audio.
+- **Riwayat** — metadata di localStorage, audio di IndexedDB browser: bisa diputar ulang & didownload kapan saja, lengkap dengan info token mana yang dipakai dan apakah terjadi rotasi.
+- **Monitoring kuota** — sisa karakter per token, progress bar, tier, tanggal reset, statistik request per token.
+
+## Cara menjalankan
+
+Butuh [Node.js](https://nodejs.org) 18+.
+
+```bash
+cd elevenlabs-hub
+npm run install:all     # install dependency root (server) + client, sekali saja
+npm run dev             # jalanin backend (:3001) + frontend (:5173) sekaligus
+```
+
+Lalu buka **http://localhost:5173** → panel **Token Pool** → **Bulk Add** → paste API key ElevenLabs kamu (ambil di elevenlabs.io → Settings → API Keys) → *Tambah ke Pool & Validasi*.
+
+### Production (sekali build, satu port)
+
+```bash
+npm run build           # build frontend ke client/dist
+npm start               # backend menyajikan frontend di http://localhost:3001
+```
+
+## Strategi rotasi token
+
+Diatur di panel Token Pool, tersimpan di server:
+
+| Strategi | Perilaku |
+|---|---|
+| **Sequential** (default) | Pakai satu token terus sampai habis/error, baru pindah ke token berikutnya sesuai urutan pool. |
+| **Round-robin** | Setiap request sukses, token berikutnya yang dipakai. Beban tersebar rata. |
+| **Most remaining** | Selalu mulai dari token dengan sisa karakter terbesar. |
+
+Perilaku pintar lainnya di backend (`server/index.js`):
+
+- Token yang **saldonya diketahui lebih kecil dari panjang teks** dilewati sejak awal — tidak membuang request.
+- Error `402/quota_exceeded`, `401 invalid_api_key`, `429`, `403`, dan `max_characters_per_request_exceeded` memicu rotasi ke token berikutnya.
+- Error validasi (`400/422`, mis. voice tidak ditemukan) **tidak** memicu rotasi dan langsung ditampilkan.
+- Token `429` di-cooldown 60 detik; token `exhausted` bisa dites ulang kapan pun pakai tombol test (masker FlaskConical) setelah reset.
+- Urutan pool bisa digeser dengan tombol ↑ ↓ — itu urutan prioritas untuk sequential & round-robin.
+
+## Model & bahasa — catatan penting
+
+- **eleven_multilingual_v2**: 29 bahasa, bahasa **terdeteksi otomatis dari teks**. Parameter `language_code` sengaja tidak dikirim untuk model ini (API mengabaikannya).
+- **eleven_flash_v2_5 / eleven_turbo_v2_5 / eleven_v3**: mendukung `language_code` (ISO 639-1) untuk memaksa bahasa — dropdown Bahasa di hub mengirimnya. Daftar bahasa dimuat dari `GET /v1/models` sesuai model terpilih bila tersedia.
+- **eleven_v3**: mendukung audio tags di teks seperti `[laughs]`, `[whispers]`, `[excited]`.
+- Format **MP3 192kbps** butuh tier Creator+, **WAV/PCM 44.1kHz** butuh Pro+ — kalau tokenmu tier bawah, ElevenLabs akan menolak format itu (error ditampilkan apa adanya).
+
+## Tuning suara
+
+- Toggle **Tuning khusus** ON: slider Stability, Similarity Boost, Style, Speed, Speaker Boost dikirim sebagai `voice_settings` per request (override).
+- Toggle OFF: suara memakai tuning bawaan yang tersimpan di ElevenLabs.
+- Preset: Natural, Narasi Stabil, Ekspresif, Cerita Anak, Podcast/Santai, Iklan/Promo. Menggeser slider manual akan menonaktifkan preset aktif.
+- **Seed**: angka 0–4294967295; seed + parameter sama menghasilkan audio yang kurang-lebih sama.
+
+## Struktur proyek
+
+```
+elevenlabs-hub/
+├── server/
+│   └── index.js            # Express: token pool, rotasi, proxy TTS/voices/models
+├── client/
+│   ├── index.html
+│   ├── vite.config.ts      # dev proxy /api -> :3001
+│   └── src/
+│       ├── App.tsx         # layout, statistik, log, riwayat
+│       ├── api.ts          # client API (tokens, voices, models, generate)
+│       ├── constants.ts    # model fallback, bahasa, format, preset, contoh teks
+│       ├── types.ts
+│       ├── idb.ts          # IndexedDB untuk blob audio riwayat
+│       ├── index.css       # tema gelap studio
+│       └── components/
+│           ├── Generator.tsx   # teks, voice picker, model/bahasa, tuning, batch
+│           ├── TokenPool.tsx   # bulk add, kuota, strategi, urutan pool
+│           ├── Player.tsx      # audio player + waveform + seek + kecepatan
+│           ├── History.tsx     # riwayat hasil generate
+│           └── ui.tsx          # slider, switch, badge status
+├── data/
+│   └── tokens.json         # ⚠️ dibuat otomatis — berisi API key kamu (lokal)
+├── package.json            # script: dev, dev:server, dev:client, build, start
+└── .env.example            # PORT, ELEVENLABS_BASE_URL
+```
+
+## Endpoint backend
+
+| Endpoint | Fungsi |
+|---|---|
+| `GET /api/tokens` | Daftar token (key selalu di-mask) |
+| `POST /api/tokens/bulk` | Bulk add + validasi kuota tiap key |
+| `POST /api/tokens` | Tambah satu token |
+| `PATCH /api/tokens/:id` | Aktif/nonaktif, label, reaktivasi |
+| `DELETE /api/tokens/:id` | Hapus token |
+| `POST /api/tokens/:id/test` | Test 1 token + refresh kuota |
+| `POST /api/tokens/refresh-all` | Refresh kuota semua token |
+| `POST /api/tokens/reorder` | Ubah urutan pool |
+| `GET /api/tokens/export` | Backup semua key (konfirmasi di UI) |
+| `GET /api/settings` · `PUT /api/settings` | Strategi rotasi & token aktif |
+| `GET /api/voices` · `GET /api/models` | Proxy ElevenLabs (dengan rotasi bila token aktif bermasalah) |
+| `POST /api/tts` | Generate dengan auto-rotate, mengembalikan audio + header `X-Attempts`, `X-Token-Masked` |
+| `GET /api/logs` · `GET /api/health` | Log server & status |
+
+## Keamanan
+
+- API key **hanya tersimpan di server lokal** (`data/tokens.json`) dan tidak pernah dikirim ke browser (browser hanya menerima versi ter-mask `sk_…abcd`).
+- File backup export berisi key lengkap — simpan di tempat aman, jangan di-commit / di-share.
+- **Jangan expose server ini ke internet publik tanpa proteksi tambahan.** App ini dirancang untuk dipakai lokal/privat.
+- `data/tokens.json` sudah masuk `.gitignore`.
+
+## Troubleshooting
+
+| Gejala | Penyebab & solusi |
+|---|---|
+| “Server offline” di hub | Backend belum jalan → jalankan `npm run dev` (atau `npm start` setelah build) dari folder proyek. |
+| Semua token invalid | Cek key tidak terpotong/tercampur spasi; ambil ulang dari dashboard ElevenLabs. Pakai tombol test untuk memastikan. |
+| “Kredit semua token habis…” | Sisa karakter semua akun < panjang teks. Tambah token baru, tunggu reset kuota, atau pakai **mode Batch** dengan potongan lebih kecil. |
+| Generate gagal HTTP 400/404 | Voice tidak tersedia di akun token aktif, atau format butuh tier lebih tinggi. Coba voice/model/format lain (MP3 128kbps paling aman). |
+| HTTP 429 terus | Token kena rate limit concurrency plan. Tunggu ±60 detik (sudah ada cooldown otomatis) atau tambah token. |
+| Daftar suara hanya “demo” | Belum ada token aktif — tambah token, lalu klik *Muat ulang suara*. |
+
+## Roadmap ide lanjutan
+
+- Gabung hasil batch jadi satu file (decode MP3 → WAV di browser).
+- Jadwal refresh kuota otomatis & notifikasi token sekarat.
+- Auth login sederhana kalau mau di-host online.
+- Pronunciation dictionary & audio effects dari catalog ElevenLabs.
