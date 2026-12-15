@@ -167,7 +167,7 @@ export default function TokenPool({
     <section className="card" id="token-pool">
       <div className="card-head">
         <div>
-          <div className="card-title"><KeyRound size={18} color="var(--accent)" /> Token Pool</div>
+          <div className="card-title"><KeyRound size={18} color="var(--accent)" /> Kelola Token</div>
           <div className="card-desc">
             {tokens.length === 0
               ? 'Tambahkan API key ElevenLabs. Bisa banyak sekaligus — habis di satu akun, otomatis pindah ke akun berikutnya.'
@@ -185,7 +185,14 @@ export default function TokenPool({
       </div>
 
       {showBulk && (
-        <div style={{ marginBottom: 16 }}>
+        <div className="group" style={{ marginBottom: 16 }}>
+          <div className="group-head">
+            <span className="group-num" aria-hidden>1</span>
+            <div>
+              <h2 className="group-title">Tambah Token</h2>
+              <p className="group-desc">Paste banyak API key sekaligus atau import dari file — duplikat otomatis dilewati.</p>
+            </div>
+          </div>
           <label className="field-label" htmlFor="bulk-keys">Paste API key — satu per baris, atau pisahkan dengan koma</label>
           <textarea
             id="bulk-keys" className="ta mono" rows={5} spellCheck={false}
@@ -217,8 +224,16 @@ export default function TokenPool({
         </div>
       )}
 
-      <div className="field" style={{ marginBottom: 14 }}>
-        <label className="field-label" htmlFor="strategy">Strategi auto-rotate</label>
+      <div className="group" style={{ marginBottom: 16 }}>
+        <div className="group-head">
+          <span className="group-num" aria-hidden>2</span>
+          <div>
+            <h2 className="group-title">Strategi Auto-Rotate</h2>
+            <p className="group-desc">Menentukan token mana yang dipakai lebih dulu dan kapan berpindah.</p>
+          </div>
+        </div>
+      <div className="field">
+        <label className="field-label" htmlFor="strategy">Strategi</label>
         <select id="strategy" className="sel" value={settings.strategy} onChange={(e) => handleStrategy(e.target.value as Strategy)}>
           <option value="sequential">Sequential — pakai satu token sampai habis, baru ganti</option>
           <option value="round_robin">Round-robin — ganti token di setiap request sukses</option>
@@ -230,7 +245,16 @@ export default function TokenPool({
           {settings.strategy === 'most_remaining' && 'Selalu mulai dari token dengan sisa karakter terbanyak (yang kuotanya belum diketahui dianggap segar).'}
         </div>
       </div>
+      </div>
 
+      <div className="group">
+        <div className="group-head">
+          <span className="group-num" aria-hidden>3</span>
+          <div>
+            <h2 className="group-title">Daftar Token{tokens.length ? ` (${tokens.length})` : ''}</h2>
+            <p className="group-desc">Kuota, status, dan urutan prioritas setiap token di pool.</p>
+          </div>
+        </div>
       {tokens.length === 0 ? (
         <div className="empty-state">
           <KeyRound size={34} />
@@ -303,11 +327,13 @@ export default function TokenPool({
         </div>
       )}
 
+      </div>
+
       <div className="alert info" style={{ marginTop: 14 }}>
         <Upload size={16} />
         <span>
-          API key tersimpan <strong>lokal di server ini</strong> (<span className="mono">data/tokens.json</span>) dan tidak dikirim ke browser.
-          Jangan expose server ini ke publik tanpa proteksi — ini dashboard untuk dipakai lokal / privat.
+          API key tersimpan <strong>lokal di server ini</strong> (<span className="mono">data/tokens.json</span>), tidak dikirim ke browser,
+          dan seluruh dashboard dilindungi <strong>password login</strong>. Tetap jangan bagikan password atau file backup token ke siapa pun.
         </span>
       </div>
     </section>

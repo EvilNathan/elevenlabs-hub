@@ -2,15 +2,53 @@ import type {
   Attempt, BulkResult, LogEntry, PoolToken, Settings, Voice, VoiceModel, VoiceSettings,
 } from './types';
 
+/** Sesi habis / belum login -> App menampilkan halaman login lagi. */
+function notifyUnauthorized(status: number, data: { code?: string }) {
+  if (status === 401 && data.code === 'unauthorized') {
+    window.dispatchEvent(new CustomEvent('elhub-unauthorized'));
+  }
+}
+
 async function jsonOrThrow<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    notifyUnauthorized(res.status, data);
     const err = new Error(data.error || data.message || `HTTP ${res.status}`) as Error & { attempts?: Attempt[]; status?: number };
     err.attempts = data.attempts;
     err.status = res.status;
     throw err;
   }
   return data as T;
+}
+
+// ---------------------------------------------------------------- auth
+export interface AuthState {
+  authenticated: boolean;
+  passwordIsDefault: boolean;
+}
+
+export async function getAuthMe(): Promise<AuthState> {
+  return jsonOrThrow(await fetch('/api/auth/me'));
+}
+
+export async function login(password: string): Promise<{ ok: boolean; passwordIsDefault: boolean }> {
+  return jsonOrThrow(await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  }));
+}
+
+export async function logout(): Promise<void> {
+  await jsonOrThrow(await fetch('/api/auth/logout', { method: 'POST' }));
+}
+
+export async function changePassword(currentPassword: string, newPassword: string): Promise<{ ok: boolean; passwordIsDefault: boolean }> {
+  return jsonOrThrow(await fetch('/api/auth/change-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ currentPassword, newPassword }),
+  }));
 }
 
 export async function getTokens(): Promise<PoolToken[]> {
@@ -132,6 +170,7 @@ export async function generateTTS(req: TtsRequest, signal?: AbortSignal): Promis
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
+    notifyUnauthorized(res.status, data);
     const err = new Error(data.error || data.message || `HTTP ${res.status}`) as Error & { attempts?: Attempt[]; status?: number };
     err.attempts = data.attempts;
     err.status = res.status;

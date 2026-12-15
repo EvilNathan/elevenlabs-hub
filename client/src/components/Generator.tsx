@@ -334,7 +334,7 @@ export default function Generator({
     <section className="card">
       <div className="card-head">
         <div>
-          <div className="card-title"><AudioLines size={18} color="var(--accent)" /> Generate TTS</div>
+          <div className="card-title"><AudioLines size={18} color="var(--accent)" /> Studio TTS</div>
           <div className="card-desc">Tulis teks, pilih suara, model, bahasa &amp; tuning — token berganti otomatis kalau kredit habis.</div>
         </div>
         <div className="card-head-right">
@@ -345,7 +345,15 @@ export default function Generator({
         </div>
       </div>
 
-      {/* ---------- teks ---------- */}
+      {/* ---------- 1. teks ---------- */}
+      <div className="group">
+        <div className="group-head">
+          <span className="group-num" aria-hidden>1</span>
+          <div>
+            <h2 className="group-title">Teks</h2>
+            <p className="group-desc">Isi teks yang akan dibacakan. Mode batch membagi teks panjang jadi beberapa bagian.</p>
+          </div>
+        </div>
       <label className="field-label" htmlFor="tts-text">Teks yang dibacakan</label>
       <textarea
         id="tts-text" className="ta" rows={6}
@@ -392,8 +400,18 @@ export default function Generator({
         </div>
       )}
 
-      {/* ---------- suara ---------- */}
-      <div className="mt-14">
+      </div>
+
+      {/* ---------- 2. suara ---------- */}
+      <div className="group">
+        <div className="group-head">
+          <span className="group-num" aria-hidden>2</span>
+          <div>
+            <h2 className="group-title">Suara</h2>
+            <p className="group-desc">Cari dan pilih voice, dengarkan contohnya sebelum generate.</p>
+          </div>
+        </div>
+      <div>
         <div className="flex-row" style={{ marginBottom: 7 }}>
           <span className="field-label" style={{ margin: 0 }}>Suara (voice)</span>
           <span className={`chip ${voicesSource === 'api' ? 'ok' : 'warn'}`} style={{ fontSize: 11 }}>
@@ -436,8 +454,18 @@ export default function Generator({
         )}
       </div>
 
-      {/* ---------- model / bahasa / format ---------- */}
-      <div className="form-grid-3">
+      </div>
+
+      {/* ---------- 3. model / bahasa / format ---------- */}
+      <div className="group">
+        <div className="group-head">
+          <span className="group-num" aria-hidden>3</span>
+          <div>
+            <h2 className="group-title">Model, Bahasa &amp; Format</h2>
+            <p className="group-desc">Model menentukan kualitas &amp; kecepatan; bahasa bisa dipaksa pada model yang mendukung.</p>
+          </div>
+        </div>
+      <div className="form-grid-3" style={{ marginTop: 0 }}>
         <div className="field">
           <label className="field-label" htmlFor="model-sel"><Mic2 size={13} style={{ verticalAlign: -2, marginRight: 4 }} />Model</label>
           <select id="model-sel" className="sel" value={modelId} onChange={(e) => setModelId(e.target.value)}>
@@ -475,9 +503,12 @@ export default function Generator({
         <div className="field-hint mt-8">{selectedModel.description}</div>
       )}
 
-      {/* ---------- tuning ---------- */}
-      <div className="card-head mt-14" style={{ marginBottom: 6 }}>
-        <div className="card-title" style={{ fontSize: 15 }}><SlidersHorizontal size={16} color="var(--accent)" /> Tuning Suara</div>
+      </div>
+
+      {/* ---------- 4. tuning ---------- */}
+      <div className="group">
+      <div className="card-head" style={{ marginBottom: 6 }}>
+        <div className="card-title" style={{ fontSize: 15 }}><span className="group-num" aria-hidden>4</span> Tuning Suara</div>
         <div className="card-head-right flex-row">
           <span className="small muted">{useCustom ? 'Tuning khusus (override per request)' : 'Pakai bawaan suara'}</span>
           <Switch on={useCustom} onToggle={() => setUseCustom((v) => !v)} />
@@ -556,7 +587,17 @@ export default function Generator({
         </div>
       )}
 
-      {/* ---------- aksi generate ---------- */}
+      </div>
+
+      {/* ---------- 5. aksi generate & hasil ---------- */}
+      <div className="group">
+        <div className="group-head">
+          <span className="group-num" aria-hidden>5</span>
+          <div>
+            <h2 className="group-title">Generate &amp; Hasil</h2>
+            <p className="group-desc">Token berganti otomatis kalau kredit habis di tengah jalan.</p>
+          </div>
+        </div>
       {mode === 'single' ? (
         <button type="button" className="btn primary block mt-14" style={{ padding: '13px 16px', fontSize: 15 }} onClick={handleGenerateSingle} disabled={generating || !text.trim()}>
           {generating ? <Loader2 size={18} className="spin" /> : <Wand2 size={18} />}
@@ -604,7 +645,7 @@ export default function Generator({
           <div>
             <strong>Generate gagal.</strong> {genError.message}
             <AttemptsList attempts={genError.attempts} />
-            {tokens.length === 0 && <div className="mt-8">Tambahkan API key dulu di panel <a href="#token-pool">Token Pool</a>.</div>}
+            {tokens.length === 0 && <div className="mt-8">Tambahkan API key dulu di panel <a href="#/tokens">Token Pool</a>.</div>}
           </div>
         </div>
       )}
@@ -622,6 +663,7 @@ export default function Generator({
           </div>
         </div>
       )}
+      </div>
     </section>
   );
 }

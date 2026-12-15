@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AudioWaveform, Coins, KeyRound, BarChart3, History as HistoryIcon,
-  RefreshCw, Loader2, TerminalSquare, ShieldAlert, Workflow,
+  AudioLines, AudioWaveform, BarChart3, Coins, History as HistoryIcon, KeyRound,
+  Loader2, LogOut, RefreshCw, Settings as SettingsIcon, ShieldAlert,
+  TerminalSquare, Trash2,
 } from 'lucide-react';
 import type { HistoryEntry, LogEntry, PoolToken, Settings } from './types';
 import { formatNumber } from './constants';
@@ -10,9 +11,28 @@ import { deleteAudio } from './idb';
 import TokenPool, { computeCurrentTokenId } from './components/TokenPool';
 import Generator from './components/Generator';
 import History from './components/History';
+import Login from './components/Login';
+import SettingsPage from './components/SettingsPage';
 
 const HISTORY_KEY = 'elhub-history-v1';
 const MAX_HISTORY = 200;
+
+type PageId = 'generate' | 'tokens' | 'history' | 'activity' | 'settings';
+type AuthPhase = 'checking' | 'login' | 'app';
+type LogFilter = 'all' | LogEntry['level'];
+
+const PAGES: { id: PageId; label: string; short: string; desc: string; icon: typeof AudioLines }[] = [
+  { id: 'generate', label: 'Generate TTS', short: 'Generate', desc: 'Tulis teks, pilih suara & tuning, hasilkan audio.', icon: AudioLines },
+  { id: 'tokens', label: 'Token Pool', short: 'Token', desc: 'API key ElevenLabs, kuota, dan strategi auto-rotate.', icon: KeyRound },
+  { id: 'history', label: 'Riwayat', short: 'Riwayat', desc: 'Hasil generate tersimpan di browser ini.', icon: HistoryIcon },
+  { id: 'activity', label: 'Aktivitas', short: 'Log', desc: 'Log rotasi token dan aktivitas dashboard.', icon: TerminalSquare },
+  { id: 'settings', label: 'Pengaturan', short: 'Atur', desc: 'Password login, sesi, dan info server.', icon: SettingsIcon },
+];
+
+function pageFromHash(): PageId {
+  const raw = window.location.hash.replace(/^#\/?/, '').split(/[/?]/)[0];
+  return (PAGES.some((p) => p.id === raw) ? raw : 'generate') as PageId;
+}
 
 function loadHistory(): HistoryEntry[] {
   try {
@@ -28,13 +48,18 @@ function logId(): string {
 }
 
 export default function App() {
+  const [authPhase, setAuthPhase] = useState<AuthPhase>('checking');
+  const [passwordIsDefault, setPasswordIsDefault] = useState(false);
+  const [page, setPage] = useState<PageId>(() => pageFromHash());
   const [tokens, setTokens] = useState<PoolToken[]>([]);
   const [settings, setSettings] = useState<Settings>({ strategy: 'sequential', activeTokenId: null });
   const [history, setHistory] = useState<HistoryEntry[]>(loadHistory);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logFilter, setLogFilter] = useState<LogFilter>('all');
   const [loading, setLoading] = useState(true);
   const [serverOnline, setServerOnline] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const loadedRef = useRef(false);
 
   const pushLog = useCallback((level: LogEntry['level'], msg: string) => {
     setLogs((prev) => [{ id: logId(), ts: Date.now(), level, msg }, ...prev].slice(0, 150));
@@ -46,28 +71,94 @@ export default function App() {
     return fresh;
   }, []);
 
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [t, s, serverLogs] = await Promise.all([api.getTokens(), api.getSettings(), api.getServerLogs()]);
+      setTokens(t);
+      setSettings(s);
+      setServerOnline(true);
+      if (serverLogs.length) setLogs(serverLogs.slice(0, 60));
+      if (t.length && !loadedRef.current) pushLog('info', `${t.length} token dimuat dari pool`);
+      loadedRef.current = true;
+    } catch {
+      setServerOnline(false);
+      pushLog('error', 'Tidak bisa terhubung ke server backend. Jalankan lewat `npm run dev` dari folder elevenlabs-hub (frontend :5173 akan proxy /api ke backend :3001).');
+    } finally {
+      setLoading(false);
+    }
+  }, [pushLog]);
+
+  // cek sesi login dulu — data hanya dimuat setelah terautentikasi
   useEffect(() => {
     (async () => {
       try {
-        const [t, s, serverLogs] = await Promise.all([api.getTokens(), api.getSettings(), api.getServerLogs()]);
-        setTokens(t);
-        setSettings(s);
-        setServerOnline(true);
-        if (serverLogs.length) setLogs(serverLogs.slice(0, 60));
-        if (t.length) pushLog('info', `${t.length} token dimuat dari pool`);
+        const me = await api.getAuthMe();
+        if (me.authenticated) {
+          setPasswordIsDefault(me.passwordIsDefault);
+          setAuthPhase('app');
+          await loadData();
+        } else {
+          setAuthPhase('login');
+          setLoading(false);
+        }
       } catch {
         setServerOnline(false);
-        pushLog('error', 'Tidak bisa terhubung ke server backend. Jalankan lewat `npm run dev` dari folder elevenlabs-hub (frontend :5173 akan proxy /api ke backend :3001).');
-      } finally {
+        setAuthPhase('login');
         setLoading(false);
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // sesi kedaluwarsa di tengah jalan -> kembali ke halaman login
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setAuthPhase('login');
+      setTokens([]);
+      setLogs([]);
+      loadedRef.current = false;
+    };
+    window.addEventListener('elhub-unauthorized', onUnauthorized);
+    return () => window.removeEventListener('elhub-unauthorized', onUnauthorized);
+  }, []);
+
+  // hash routing: #/generate, #/tokens, … (tombol back browser tetap jalan)
+  useEffect(() => {
+    const onHash = () => setPage(pageFromHash());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+
+  useEffect(() => {
+    document.title = authPhase === 'login'
+      ? 'Masuk — ElevenLabs Hub'
+      : `${PAGES.find((p) => p.id === page)?.label ?? 'ElevenLabs Hub'} — ElevenLabs Hub`;
+  }, [page, authPhase]);
+
   useEffect(() => {
     try { localStorage.setItem(HISTORY_KEY, JSON.stringify(history.slice(0, MAX_HISTORY))); } catch { /* storage penuh — abaikan */ }
   }, [history]);
+
+  const navigate = useCallback((id: PageId) => {
+    if (pageFromHash() === id) setPage(id);
+    else window.location.hash = `/${id}`;
+  }, []);
+
+  async function handleLoginSuccess(isDefault: boolean) {
+    setPasswordIsDefault(isDefault);
+    setAuthPhase('app');
+    await loadData();
+  }
+
+  async function handleLogout() {
+    try { await api.logout(); } catch { /* sesi lokal tetap dibersihkan */ }
+    setAuthPhase('login');
+    setTokens([]);
+    setLogs([]);
+    setPasswordIsDefault(false);
+    loadedRef.current = false;
+  }
 
   const handleGenerated = useCallback((entry: HistoryEntry) => {
     setHistory((prev) => [entry, ...prev].slice(0, MAX_HISTORY));
@@ -81,8 +172,10 @@ export default function App() {
     setRefreshing(true);
     try {
       await refreshTokens();
+      setServerOnline(true);
       pushLog('success', 'Daftar token diperbarui dari server');
     } catch {
+      setServerOnline(false);
       pushLog('error', 'Gagal refresh: server backend tidak merespons');
     } finally { setRefreshing(false); }
   }
@@ -102,139 +195,279 @@ export default function App() {
     [tokens, settings],
   );
 
+  const visibleLogs = useMemo(
+    () => (logFilter === 'all' ? logs : logs.filter((l) => l.level === logFilter)),
+    [logs, logFilter],
+  );
+
+  if (authPhase === 'checking') {
+    return (
+      <div className="login-shell">
+        <div className="empty-state"><Loader2 size={30} className="spin" /> Memeriksa sesi…</div>
+      </div>
+    );
+  }
+
+  if (authPhase === 'login') {
+    return <Login onSuccess={handleLoginSuccess} />;
+  }
+
+  const activePage = PAGES.find((p) => p.id === page) ?? PAGES[0];
+
   return (
-    <div>
-      <header className="topbar">
-        <div className="topbar-inner">
+    <div className="layout">
+      {/* ---------- sidebar (desktop) ---------- */}
+      <aside className="sidebar">
+        <div className="sidebar-brand">
           <div className="logo-mark"><AudioWaveform size={23} /></div>
           <div>
             <div className="logo-title">ElevenLabs Hub</div>
-            <div className="logo-sub">TTS Dashboard · Token Pool · Auto-Rotate</div>
+            <div className="logo-sub">Token Pool · Auto-Rotate</div>
           </div>
-          <div className="topbar-right">
-            <span className="pill">
+        </div>
+
+        <nav className="side-nav" aria-label="Navigasi utama">
+          {PAGES.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className={`side-nav-item${page === p.id ? ' active' : ''}`}
+              onClick={() => navigate(p.id)}
+              aria-current={page === p.id ? 'page' : undefined}
+            >
+              <p.icon size={19} />
+              <span>{p.label}</span>
+              {p.id === 'tokens' && stats.total > 0 && <span className="nav-badge">{stats.active}/{stats.total}</span>}
+              {p.id === 'history' && history.length > 0 && <span className="nav-badge">{history.length}</span>}
+              {p.id === 'settings' && passwordIsDefault && <span className="nav-dot" title="Password masih default" />}
+            </button>
+          ))}
+        </nav>
+
+        <div className="sidebar-foot">
+          <div className="pool-summary">
+            <div className="pool-summary-row">
               <span className={`dot ${serverOnline ? 'green' : 'red'}`} />
               {serverOnline ? 'Server terhubung' : 'Server offline'}
-            </span>
+            </div>
+            <div className="pool-summary-row muted">
+              <Coins size={14} />
+              {stats.knownQuota ? `${formatNumber(stats.remaining)} char tersisa` : 'Kuota pool belum diketahui'}
+            </div>
             {currentToken && (
-              <span className="pill" title="Token yang akan dipakai generate berikutnya">
-                Aktif berikutnya: <strong className="mono">{currentToken.masked}</strong>
-              </span>
+              <div className="pool-summary-row muted">
+                <KeyRound size={14} />
+                Berikutnya <strong className="mono">{currentToken.masked}</strong>
+              </div>
             )}
-            <button className="btn sm" onClick={handleManualRefresh} disabled={refreshing}>
+          </div>
+          <button type="button" className="btn block" onClick={handleLogout}>
+            <LogOut size={15} /> Keluar
+          </button>
+        </div>
+      </aside>
+
+      {/* ---------- konten ---------- */}
+      <div className="content">
+        <header className="page-head">
+          <div className="page-head-brand">
+            <div className="logo-mark sm"><AudioWaveform size={19} /></div>
+            <div>
+              <h1 className="page-title">{activePage.label}</h1>
+              <p className="page-desc">{activePage.desc}</p>
+            </div>
+          </div>
+          <div className="page-head-actions">
+            <span className="pill">
+              <span className={`dot ${serverOnline ? 'green' : 'red'}`} />
+              {serverOnline ? 'Terhubung' : 'Offline'}
+            </span>
+            <button type="button" className="btn sm" onClick={handleManualRefresh} disabled={refreshing}>
               {refreshing ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />} Refresh
             </button>
+            <button type="button" className="btn sm icon only-mobile" onClick={handleLogout} aria-label="Keluar">
+              <LogOut size={15} />
+            </button>
           </div>
-        </div>
-      </header>
+        </header>
 
-      <main className="app-shell">
-        <div className="stats-row">
-          <div className="stat-card">
-            <div className="stat-label"><Coins size={13} /> Sisa Kredit Pool</div>
-            <div className="stat-value">{stats.knownQuota ? formatNumber(stats.remaining) : '—'}</div>
-            <div className="stat-sub">total karakter dari semua token aktif</div>
-          </div>
-          <div className="stat-card">
-            <div className="stat-label"><KeyRound size={13} /> Token Aktif</div>
-            <div className="stat-value">{stats.active}<span className="dim" style={{ fontSize: 16 }}> / {stats.total}</span></div>
-            <div className="stat-sub">siap dipakai untuk generate</div>
-          </div>
-          <div className="stat-card">
-            <div className="stat-label"><BarChart3 size={13} /> Terpakai di Pool</div>
-            <div className="stat-value">{stats.knownQuota ? formatNumber(stats.usedPool) : '—'}</div>
-            <div className="stat-sub">karakter terpakai menurut ElevenLabs</div>
-          </div>
-          <div className="stat-card">
-            <div className="stat-label"><HistoryIcon size={13} /> Generate Sesi Ini</div>
-            <div className="stat-value">{history.length}</div>
-            <div className="stat-sub">{formatNumber(stats.sessionChars)} karakter dalam {history.length} hasil</div>
-          </div>
-        </div>
-
-        {!serverOnline && !loading && (
-          <div className="alert error" style={{ marginBottom: 18 }}>
-            <ShieldAlert size={17} />
-            <span>
-              Backend tidak terhubung. Jalankan dari folder proyek: <span className="mono">npm install</span> lalu <span className="mono">npm run install:all</span> dan <span className="mono">npm run dev</span>,
-              lalu buka <span className="mono">http://localhost:5173</span>. Jangan membuka file HTML langsung.
-            </span>
-          </div>
-        )}
-
-        {loading ? (
-          <div className="empty-state"><Loader2 size={30} className="spin" /> Memuat token pool…</div>
-        ) : (
-          <div className="main-grid">
-            <div className="col-stack">
-              <Generator
-                tokens={tokens}
-                onGenerated={handleGenerated}
-                onTokensRefresh={handleTokensRefresh}
-                pushLog={pushLog}
-              />
-              <History
-                entries={history}
-                onClear={() => { setHistory([]); pushLog('warn', 'Riwayat metadata dibersihkan'); }}
-                onDelete={(id) => {
-                  setHistory((prev) => prev.filter((e) => e.id !== id));
-                  deleteAudio(id);
-                }}
-              />
+        <main className="page-main">
+          {passwordIsDefault && page !== 'settings' && (
+            <div className="alert warn banner" role="alert">
+              <ShieldAlert size={16} />
+              <span>
+                Password login masih <strong>default</strong>.{' '}
+                <button type="button" className="link-btn" onClick={() => navigate('settings')}>
+                  Ganti di Pengaturan
+                </button>{' '}
+                sebelum dashboard ini dibuka dari jaringan lain.
+              </span>
             </div>
+          )}
 
-            <div className="col-stack">
-              <TokenPool
-                tokens={tokens}
-                settings={settings}
-                onTokensChange={setTokens}
-                onSettingsChange={setSettings}
-                pushLog={pushLog}
-              />
+          {!serverOnline && !loading && (
+            <div className="alert error banner">
+              <ShieldAlert size={17} />
+              <span>
+                Backend tidak terhubung. Jalankan dari folder proyek: <span className="mono">npm run install:all</span> lalu{' '}
+                <span className="mono">npm run dev</span>, lalu buka <span className="mono">http://localhost:5173</span>.
+              </span>
+            </div>
+          )}
 
-              <section className="card">
-                <div className="card-head" style={{ marginBottom: 10 }}>
-                  <div>
-                    <div className="card-title" style={{ fontSize: 15 }}><Workflow size={16} color="var(--accent)" /> Cara Auto-Rotate</div>
-                  </div>
-                </div>
-                <ol style={{ margin: 0, paddingLeft: 20, color: 'var(--text-2)', fontSize: 13.5, display: 'grid', gap: 7 }}>
-                  <li>Setiap generate dimulai dari token sesuai strategi yang kamu pilih.</li>
-                  <li>Token yang saldonya diketahui kurang dari panjang teks <strong style={{ color: 'var(--text)' }}>dilewati di depan</strong> — tidak buang-buang request.</li>
-                  <li>Kalau API menjawab <span className="mono">402/quota habis</span>, <span className="mono">401 invalid</span>, atau <span className="mono">429 rate limit</span>, token itu ditandai dan request <strong style={{ color: 'var(--text)' }}>otomatis diteruskan</strong> ke token berikutnya. Kamu tidak perlu klik apa-apa.</li>
-                  <li>Error validasi (teks kosong, voice/model salah) tidak memicu rotasi — langsung ditampilkan apa adanya.</li>
-                  <li>Teks panjang? Pakai mode <strong style={{ color: 'var(--text)' }}>Batch</strong> — tiap potongan bisa memakai token berbeda.</li>
-                </ol>
-              </section>
-
-              <section className="card">
-                <div className="card-head" style={{ marginBottom: 10 }}>
-                  <div className="card-title" style={{ fontSize: 15 }}><TerminalSquare size={16} color="var(--accent)" /> Log Rotasi &amp; Aktivitas</div>
-                  <div className="card-head-right">
-                    <button className="btn sm" onClick={() => setLogs([])}>Bersihkan</button>
-                  </div>
-                </div>
-                {logs.length === 0 ? (
-                  <div className="empty-state small">Belum ada aktivitas. Setiap generate, rotasi, dan perubahan token akan tercatat di sini.</div>
-                ) : (
-                  <div className="log-list">
-                    {logs.map((l) => (
-                      <div key={l.id} className="log-item">
-                        <span className="log-time mono">{new Date(l.ts).toLocaleTimeString('id-ID', { hour12: false })}</span>
-                        <span className={`log-msg ${l.level === 'success' || l.level === 'warn' || l.level === 'error' ? l.level : ''}`}>{l.msg}</span>
-                      </div>
-                    ))}
+          {loading ? (
+            <div className="empty-state"><Loader2 size={30} className="spin" /> Memuat token pool…</div>
+          ) : (
+            <>
+              {/* Halaman tetap ter-mount (disembunyikan) supaya isi form tidak hilang saat pindah halaman. */}
+              <div hidden={page !== 'generate'}>
+                {tokens.length === 0 && (
+                  <div className="alert info banner">
+                    <KeyRound size={16} />
+                    <span>
+                      Pool masih kosong — generate butuh minimal satu API key.{' '}
+                      <button type="button" className="link-btn" onClick={() => navigate('tokens')}>
+                        Tambah token di Token Pool
+                      </button>
+                    </span>
                   </div>
                 )}
-              </section>
-            </div>
-          </div>
-        )}
+                <Generator
+                  tokens={tokens}
+                  onGenerated={handleGenerated}
+                  onTokensRefresh={handleTokensRefresh}
+                  pushLog={pushLog}
+                />
+              </div>
 
-        <footer className="small dim" style={{ marginTop: 28, textAlign: 'center' }}>
-          ElevenLabs Hub — dashboard lokal untuk Text-to-Speech ElevenLabs. API key tersimpan di <span className="mono">data/tokens.json</span> di mesin ini saja. Selalu patuhi ketentuan layanan &amp; batas pemakaian akun ElevenLabs kamu.
-        </footer>
-      </main>
+              <div hidden={page !== 'tokens'}>
+                <div className="stats-row">
+                  <div className="stat-card">
+                    <div className="stat-label"><Coins size={13} /> Sisa Kredit Pool</div>
+                    <div className="stat-value">{stats.knownQuota ? formatNumber(stats.remaining) : '—'}</div>
+                    <div className="stat-sub">total karakter dari semua token aktif</div>
+                  </div>
+                  <div className="stat-card">
+                    <div className="stat-label"><KeyRound size={13} /> Token Aktif</div>
+                    <div className="stat-value">{stats.active}<span className="dim stat-value-sub"> / {stats.total}</span></div>
+                    <div className="stat-sub">siap dipakai untuk generate</div>
+                  </div>
+                  <div className="stat-card">
+                    <div className="stat-label"><BarChart3 size={13} /> Terpakai di Pool</div>
+                    <div className="stat-value">{stats.knownQuota ? formatNumber(stats.usedPool) : '—'}</div>
+                    <div className="stat-sub">karakter terpakai menurut ElevenLabs</div>
+                  </div>
+                  <div className="stat-card">
+                    <div className="stat-label"><HistoryIcon size={13} /> Generate Sesi Ini</div>
+                    <div className="stat-value">{history.length}</div>
+                    <div className="stat-sub">{formatNumber(stats.sessionChars)} karakter dalam {history.length} hasil</div>
+                  </div>
+                </div>
+                <TokenPool
+                  tokens={tokens}
+                  settings={settings}
+                  onTokensChange={setTokens}
+                  onSettingsChange={setSettings}
+                  pushLog={pushLog}
+                />
+              </div>
+
+              <div hidden={page !== 'history'}>
+                <History
+                  entries={history}
+                  onClear={() => { setHistory([]); pushLog('warn', 'Riwayat metadata dibersihkan'); }}
+                  onDelete={(id) => {
+                    setHistory((prev) => prev.filter((e) => e.id !== id));
+                    deleteAudio(id);
+                  }}
+                />
+              </div>
+
+              <div hidden={page !== 'activity'}>
+                <section className="card" aria-labelledby="activity-title">
+                  <div className="card-head">
+                    <div>
+                      <div className="card-title" id="activity-title"><TerminalSquare size={18} /> Log Rotasi &amp; Aktivitas</div>
+                      <div className="card-desc">Setiap generate, rotasi token, login, dan perubahan tercatat di sini.</div>
+                    </div>
+                    <div className="card-head-right">
+                      <button type="button" className="btn sm danger" onClick={() => setLogs([])} disabled={!logs.length}>
+                        <Trash2 size={14} /> Bersihkan
+                      </button>
+                    </div>
+                  </div>
+                  <div className="preset-row" role="group" aria-label="Filter log">
+                    {([
+                      ['all', 'Semua'], ['info', 'Info'], ['success', 'Sukses'], ['warn', 'Peringatan'], ['error', 'Error'],
+                    ] as [LogFilter, string][]).map(([value, label]) => (
+                      <button
+                        key={value} type="button"
+                        className={`preset-btn${logFilter === value ? ' active' : ''}`}
+                        onClick={() => setLogFilter(value)}
+                        aria-pressed={logFilter === value}
+                      >
+                        {label}
+                        {value !== 'all' && ` (${logs.filter((l) => l.level === value).length})`}
+                      </button>
+                    ))}
+                  </div>
+                  {visibleLogs.length === 0 ? (
+                    <div className="empty-state">
+                      <TerminalSquare size={32} />
+                      <div>{logs.length ? 'Tidak ada log pada filter ini.' : 'Belum ada aktivitas. Generate suara atau tambah token untuk mulai.'}</div>
+                    </div>
+                  ) : (
+                    <div className="log-list tall">
+                      {visibleLogs.map((l) => (
+                        <div key={l.id} className="log-item">
+                          <span className="log-time mono">{new Date(l.ts).toLocaleTimeString('id-ID', { hour12: false })}</span>
+                          <span className={`log-msg ${l.level}`}>{l.msg}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </div>
+
+              <div hidden={page !== 'settings'}>
+                <SettingsPage
+                  passwordIsDefault={passwordIsDefault}
+                  onPasswordChanged={() => setPasswordIsDefault(false)}
+                  onLogout={handleLogout}
+                  serverOnline={serverOnline}
+                  tokenCount={tokens.length}
+                  settings={settings}
+                  pushLog={pushLog}
+                />
+              </div>
+            </>
+          )}
+
+          <footer className="app-footer">
+            ElevenLabs Hub — API key tersimpan di <span className="mono">data/tokens.json</span> di mesin ini dan
+            dilindungi password login. Selalu patuhi ketentuan layanan &amp; batas pemakaian akun ElevenLabs kamu.
+          </footer>
+        </main>
+      </div>
+
+      {/* ---------- bottom nav (mobile) ---------- */}
+      <nav className="bottom-nav" aria-label="Navigasi utama">
+        {PAGES.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            className={`bottom-nav-item${page === p.id ? ' active' : ''}`}
+            onClick={() => navigate(p.id)}
+            aria-current={page === p.id ? 'page' : undefined}
+          >
+            <span className="bottom-nav-icon">
+              <p.icon size={21} />
+              {p.id === 'settings' && passwordIsDefault && <span className="nav-dot corner" />}
+            </span>
+            <span>{p.short}</span>
+          </button>
+        ))}
+      </nav>
     </div>
   );
 }

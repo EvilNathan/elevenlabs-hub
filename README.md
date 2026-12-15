@@ -9,6 +9,8 @@ Dashboard **Text-to-Speech ElevenLabs** dengan **Token Pool + auto-rotate**:
 - **Voice picker** — semua suara dari akun kamu (`GET /v1/voices`), bisa dicari (nama/bahasa/aksen/gender), ada tombol preview audio.
 - **Riwayat** — metadata di localStorage, audio di IndexedDB browser: bisa diputar ulang & didownload kapan saja, lengkap dengan info token mana yang dipakai dan apakah terjadi rotasi.
 - **Monitoring kuota** — sisa karakter per token, progress bar, tier, tanggal reset, statistik request per token.
+- **Login password** — seluruh dashboard & API dilindungi password (default awal `123456`, ganti dari halaman **Pengaturan**). Hash scrypt, sesi cookie httpOnly 7 hari, kunci 60 detik sesudah 5x login gagal.
+- **UI multi-halaman** — sidebar di desktop / bottom-nav di HP: **Generate TTS**, **Token Pool**, **Riwayat**, **Aktivitas**, **Pengaturan** (`#/generate`, `#/tokens`, dst). Tiap halaman terkelompok per seksi bernomor, bukan menumpuk dalam satu halaman.
 
 ## Cara menjalankan
 
@@ -20,7 +22,9 @@ npm run install:all     # install dependency root (server) + client, sekali saja
 npm run dev             # jalanin backend (:3001) + frontend (:5173) sekaligus
 ```
 
-Lalu buka **http://localhost:5173** → panel **Token Pool** → **Bulk Add** → paste API key ElevenLabs kamu (ambil di elevenlabs.io → Settings → API Keys) → *Tambah ke Pool & Validasi*.
+Lalu buka **http://localhost:5173** → login dengan password default **`123456`** → halaman **Token Pool** → **Bulk Add** → paste API key ElevenLabs kamu (ambil di elevenlabs.io → Settings → API Keys) → *Tambah ke Pool & Validasi*.
+
+> ⚠️ **Segera ganti password default** di halaman **Pengaturan → Keamanan — Password Login** (password saat ini `123456`, lalu password baru minimal 6 karakter). Dashboard akan terus menampilkan peringatan selama password masih default.
 
 ### Production (sekali build, satu port)
 
@@ -80,6 +84,8 @@ elevenlabs-hub/
 │       └── components/
 │           ├── Generator.tsx   # teks, voice picker, model/bahasa, tuning, batch
 │           ├── TokenPool.tsx   # bulk add, kuota, strategi, urutan pool
+│           ├── Login.tsx       # halaman login password
+│           ├── SettingsPage.tsx# ganti password, sesi & server, cara auto-rotate
 │           ├── Player.tsx      # audio player + waveform + seek + kecepatan
 │           ├── History.tsx     # riwayat hasil generate
 │           └── ui.tsx          # slider, switch, badge status
@@ -91,8 +97,13 @@ elevenlabs-hub/
 
 ## Endpoint backend
 
+Semua endpoint `/api/*` **wajib login** (cookie sesi), kecuali `POST /api/auth/login`, `GET /api/auth/me`, dan `GET /api/health` (tanpa sesi hanya menjawab `{ ok: true }`).
+
 | Endpoint | Fungsi |
 |---|---|
+| `POST /api/auth/login` · `POST /api/auth/logout` | Login (password default awal `123456`) & logout |
+| `GET /api/auth/me` | Status sesi + apakah password masih default |
+| `POST /api/auth/change-password` | Ganti password (butuh password saat ini; semua sesi lain dikeluarkan) |
 | `GET /api/tokens` | Daftar token (key selalu di-mask) |
 | `POST /api/tokens/bulk` | Bulk add + validasi kuota tiap key |
 | `POST /api/tokens` | Tambah satu token |
@@ -109,9 +120,9 @@ elevenlabs-hub/
 
 ## Keamanan
 
-- API key **hanya tersimpan di server lokal** (`data/tokens.json`) dan tidak pernah dikirim ke browser (browser hanya menerima versi ter-mask `sk_…abcd`).
+- API key **hanya tersimpan di server lokal** (`data/tokens.json`, mode file `600`) dan tidak pernah dikirim ke browser (browser hanya menerima versi ter-mask `sk_…abcd`).
+- Seluruh dashboard & API dilindungi **password login** (hash scrypt di `data/tokens.json`, sesi cookie httpOnly + SameSite=Lax 7 hari, rate-limit login). Password default awal `123456` — **wajib diganti** dari halaman Pengaturan sebelum dashboard dibuka dari jaringan lain / tunnel.
 - File backup export berisi key lengkap — simpan di tempat aman, jangan di-commit / di-share.
-- **Jangan expose server ini ke internet publik tanpa proteksi tambahan.** App ini dirancang untuk dipakai lokal/privat.
 - `data/tokens.json` sudah masuk `.gitignore`.
 
 ## Troubleshooting
@@ -124,10 +135,10 @@ elevenlabs-hub/
 | Generate gagal HTTP 400/404 | Voice tidak tersedia di akun token aktif, atau format butuh tier lebih tinggi. Coba voice/model/format lain (MP3 128kbps paling aman). |
 | HTTP 429 terus | Token kena rate limit concurrency plan. Tunggu ±60 detik (sudah ada cooldown otomatis) atau tambah token. |
 | Daftar suara hanya “demo” | Belum ada token aktif — tambah token, lalu klik *Muat ulang suara*. |
+| Lupa password login | Hentikan server, hapus bagian `auth` dari `data/tokens.json`, jalankan lagi — password kembali ke default awal `123456` (atau `HUB_DEFAULT_PASSWORD` bila diset). |
 
 ## Roadmap ide lanjutan
 
 - Gabung hasil batch jadi satu file (decode MP3 → WAV di browser).
 - Jadwal refresh kuota otomatis & notifikasi token sekarat.
-- Auth login sederhana kalau mau di-host online.
 - Pronunciation dictionary & audio effects dari catalog ElevenLabs.

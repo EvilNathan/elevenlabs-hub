@@ -16,12 +16,13 @@ const PORT = process.env.PORT || 3001;
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 // ---------------------------------------------------------------- store
-let store = { tokens: [], settings: { strategy: 'sequential', activeTokenId: null } };
+let store = { tokens: [], settings: { strategy: 'sequential', activeTokenId: null }, auth: null };
 try {
   if (fs.existsSync(DATA_FILE)) {
     const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
     if (Array.isArray(parsed.tokens)) store.tokens = parsed.tokens;
     if (parsed.settings) store.settings = { ...store.settings, ...parsed.settings };
+    if (parsed.auth && typeof parsed.auth.passwordHash === 'string') store.auth = parsed.auth;
   }
 } catch (e) {
   console.error('Gagal membaca data/tokens.json:', e.message);
@@ -29,11 +30,87 @@ try {
 
 function save() {
   const tmp = DATA_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmp, DATA_FILE);
+  try { fs.chmodSync(DATA_FILE, 0o600); } catch { /* filesystem tanpa chmod — abaikan */ }
 }
 
 const uid = () => crypto.randomUUID().slice(0, 8) + Date.now().toString(36);
+
+// ---------------------------------------------------------------- auth
+// Password login dashboard. Default awal "123456" (atau env HUB_DEFAULT_PASSWORD
+// saat pertama kali dibuat), tersimpan sebagai hash scrypt — bukan teks polos —
+// dan bisa diganti user dari halaman Pengaturan.
+const DEFAULT_PASSWORD = process.env.HUB_DEFAULT_PASSWORD || '123456';
+const SESSION_COOKIE = 'elhub_session';
+const SESSION_MAX_AGE_S = 7 * 24 * 60 * 60; // 7 hari
+const sessions = new Map(); // sha256(token) -> { createdAt, expiresAt }
+const loginAttempts = new Map(); // ip -> { fails, lockedUntil }
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(String(password), salt, 64);
+  return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
+}
+
+function verifyPassword(password, stored) {
+  try {
+    const [scheme, saltHex, hashHex] = String(stored || '').split('$');
+    if (scheme !== 'scrypt' || !saltHex || !hashHex) return false;
+    const expected = Buffer.from(hashHex, 'hex');
+    const actual = crypto.scryptSync(String(password ?? ''), Buffer.from(saltHex, 'hex'), expected.length);
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+if (!store.auth) {
+  store.auth = { passwordHash: hashPassword(DEFAULT_PASSWORD), passwordIsDefault: true, changedAt: null };
+  save();
+  console.log('  Auth: password login default dibuat (ganti dari halaman Pengaturan).');
+}
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+const sessionKey = (token) => crypto.createHash('sha256').update(token).digest('hex');
+
+function getSession(req) {
+  const token = parseCookies(req)[SESSION_COOKIE];
+  if (!token) return null;
+  const session = sessions.get(sessionKey(token));
+  if (!session) return null;
+  if (session.expiresAt <= Date.now()) {
+    sessions.delete(sessionKey(token));
+    return null;
+  }
+  return session;
+}
+
+function isHttps(req) {
+  return req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+}
+
+function createSession(req, res) {
+  const token = crypto.randomBytes(32).toString('hex');
+  sessions.set(sessionKey(token), { createdAt: Date.now(), expiresAt: Date.now() + SESSION_MAX_AGE_S * 1000 });
+  res.setHeader('Set-Cookie',
+    `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_MAX_AGE_S}${isHttps(req) ? '; Secure' : ''}`);
+}
+
+function clearSession(req, res) {
+  const token = parseCookies(req)[SESSION_COOKIE];
+  if (token) sessions.delete(sessionKey(token));
+  res.setHeader('Set-Cookie',
+    `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isHttps(req) ? '; Secure' : ''}`);
+}
 
 // ---------------------------------------------------------------- logs (in-memory)
 const logs = [];
@@ -198,10 +275,102 @@ function detailOf(body) {
 
 // ---------------------------------------------------------------- app
 const app = express();
-app.use(cors());
+app.set('trust proxy', 'loopback');
+// Dashboard ini same-origin (Vite proxy / build statis). CORS hanya untuk
+// origin lokal saat development — bukan terbuka untuk semua situs.
+app.use(cors({
+  credentials: true,
+  origin(origin, callback) {
+    if (!origin) return callback(null, true);
+    try {
+      const { hostname } = new URL(origin);
+      const local = ['localhost', '127.0.0.1', '::1'].includes(hostname);
+      return callback(null, local);
+    } catch {
+      return callback(null, false);
+    }
+  },
+}));
 app.use(express.json({ limit: '5mb' }));
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
 
-app.get('/api/health', (_req, res) => {
+// Semua /api wajib login, kecuali login/me/health (health tanpa sesi hanya
+// menjawab ok, tanpa membocorkan jumlah token).
+const PUBLIC_API = new Set(['POST /auth/login', 'GET /auth/me', 'GET /health']);
+app.use('/api', (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (PUBLIC_API.has(`${req.method} ${req.path}`)) return next();
+  if (getSession(req)) return next();
+  return res.status(401).json({ error: 'Belum login. Masuk dulu untuk memakai dashboard.', message: 'Belum login.', code: 'unauthorized' });
+});
+
+// --- auth routes
+app.get('/api/auth/me', (req, res) => {
+  const authed = Boolean(getSession(req));
+  res.json({ authenticated: authed, passwordIsDefault: authed ? Boolean(store.auth.passwordIsDefault) : false });
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const attempt = loginAttempts.get(ip) || { fails: 0, lockedUntil: 0 };
+  if (attempt.lockedUntil > Date.now()) {
+    const detik = Math.ceil((attempt.lockedUntil - Date.now()) / 1000);
+    return res.status(429).json({ error: `Terlalu banyak percobaan gagal. Coba lagi dalam ${detik} detik.`, message: 'Terlalu banyak percobaan gagal.' });
+  }
+  const password = String(req.body?.password ?? '');
+  if (!password || !verifyPassword(password, store.auth.passwordHash)) {
+    attempt.fails += 1;
+    if (attempt.fails >= 5) {
+      attempt.lockedUntil = Date.now() + 60_000;
+      attempt.fails = 0;
+      addLog('warn', 'Login gagal 5x berturut-turut — dikunci 60 detik');
+    }
+    loginAttempts.set(ip, attempt);
+    await new Promise((r) => setTimeout(r, 400)); // perlambat brute-force
+    return res.status(401).json({ error: 'Password salah.', message: 'Password salah.' });
+  }
+  loginAttempts.delete(ip);
+  createSession(req, res);
+  addLog('info', 'Login dashboard berhasil');
+  res.json({ ok: true, passwordIsDefault: Boolean(store.auth.passwordIsDefault) });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  clearSession(req, res);
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/change-password', (req, res) => {
+  const currentPassword = String(req.body?.currentPassword ?? '');
+  const newPassword = String(req.body?.newPassword ?? '');
+  if (!verifyPassword(currentPassword, store.auth.passwordHash)) {
+    return res.status(401).json({ error: 'Password saat ini salah.', message: 'Password saat ini salah.' });
+  }
+  if (newPassword.length < 6) {
+    return res.status(400).json({ error: 'Password baru minimal 6 karakter.', message: 'Password baru minimal 6 karakter.' });
+  }
+  if (newPassword === currentPassword) {
+    return res.status(400).json({ error: 'Password baru harus berbeda dari password saat ini.', message: 'Password baru harus berbeda.' });
+  }
+  store.auth = {
+    passwordHash: hashPassword(newPassword),
+    passwordIsDefault: newPassword === DEFAULT_PASSWORD,
+    changedAt: Date.now(),
+  };
+  save();
+  sessions.clear(); // semua sesi lama gugur, sesi ini dibuat ulang
+  createSession(req, res);
+  addLog('warn', 'Password login dashboard diganti dari Pengaturan');
+  res.json({ ok: true, passwordIsDefault: store.auth.passwordIsDefault });
+});
+
+app.get('/api/health', (req, res) => {
+  if (!getSession(req)) return res.json({ ok: true });
   res.json({ ok: true, tokens: store.tokens.length, baseUrl: BASE_URL });
 });
 
