@@ -58,6 +58,11 @@ export interface Voice {
   preview_url?: string | null;
   labels?: Record<string, string>;
   available_for_tiers?: string[];
+  access?: 'free' | 'subscribe';
+  access_reason?: string;
+  library_category?: string | null;
+  free_users_allowed?: boolean;
+  public_owner_id?: string | null;
   high_quality_base_model_ids?: string[];
   settings?: Record<string, unknown>;
 }

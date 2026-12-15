@@ -799,12 +799,30 @@ async function fetchWithRotation(pathname, acceptJson = true) {
   throw err;
 }
 
+function classifyVoiceAccess(voice) {
+  const category = String(voice?.category || '').toLowerCase();
+  const tiers = Array.isArray(voice?.available_for_tiers)
+    ? voice.available_for_tiers.map((t) => String(t).toLowerCase())
+    : [];
+  if (tiers.length && !tiers.includes('free')) {
+    return { access: 'subscribe', access_reason: `Butuh tier ${tiers.join('/')}` };
+  }
+  if (['professional', 'famous', 'high_quality', 'library'].includes(category)) {
+    return { access: 'subscribe', access_reason: 'Library/professional voice lewat API butuh plan berbayar' };
+  }
+  if (category === 'premade') return { access: 'free', access_reason: 'Suara premade bisa dipakai akun free lewat API' };
+  if (['cloned', 'generated', 'instant'].includes(category)) {
+    return { access: 'free', access_reason: 'Suara milik akun bisa dipakai lewat API' };
+  }
+  return { access: 'free', access_reason: 'Suara akun' };
+}
+
 async function getVoicesData() {
   const hit = cache.get('voices');
   if (hit && hit.expires > Date.now()) return { voices: hit.data, cached: true, fromToken: hit.from };
   const { res: upstreamRes, token } = await fetchWithRotation('/v1/voices');
   const body = await upstreamRes.json().catch(() => ({}));
-  const voices = body.voices || [];
+  const voices = (body.voices || []).map((v) => ({ ...v, ...classifyVoiceAccess(v) }));
   cache.set('voices', { data: voices, expires: Date.now() + 60_000, from: maskKey(token.key) });
   return { voices, cached: false, fromToken: maskKey(token.key) };
 }
@@ -825,6 +843,9 @@ function normalizeSharedVoice(v) {
     },
     public_owner_id: v.public_owner_id || null,
     free_users_allowed: v.free_users_allowed,
+    library_category: v.category || null,
+    access: 'subscribe',
+    access_reason: 'Library voice lewat API butuh plan berbayar',
   };
 }
 

@@ -95,6 +95,7 @@ export default function Generator({
   const [voicesSource, setVoicesSource] = useState<'api' | 'demo'>('demo');
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voiceTab, setVoiceTab] = useState<'account' | 'library'>('account');
+  const [accessFilter, setAccessFilter] = useState<'all' | 'free' | 'subscribe'>('all');
   const [libraryVoices, setLibraryVoices] = useState<Voice[]>([]);
   const [libraryLoading, setLibraryLoading] = useState(false);
   const [libraryError, setLibraryError] = useState<string | null>(null);
@@ -140,16 +141,40 @@ export default function Generator({
 
   const selectedVoice = voices.find((v) => v.voice_id === selectedVoiceId) || voices[0];
   const selectedModel = models.find((m) => m.model_id === modelId) || FALLBACK_MODELS[0];
+  const hasPaidToken = tokens.some((t) => t.enabled && t.status !== 'invalid' && t.quota?.tier && t.quota.tier !== 'free');
+
+  function voiceAccess(v: Voice): 'free' | 'subscribe' {
+    if (v.access) return v.access;
+    const category = (v.category || '').toLowerCase();
+    if (['professional', 'famous', 'high_quality', 'library'].includes(category)) return 'subscribe';
+    if (v.available_for_tiers?.length && !v.available_for_tiers.map((t) => t.toLowerCase()).includes('free')) return 'subscribe';
+    return 'free';
+  }
+  function canUseNow(v: Voice) {
+    return voiceAccess(v) === 'free' || hasPaidToken;
+  }
+  function matchesAccess(v: Voice) {
+    if (accessFilter === 'all') return true;
+    if (accessFilter === 'free') return canUseNow(v);
+    return !canUseNow(v);
+  }
 
   const filteredVoices = useMemo(() => {
     const q = voiceSearch.trim().toLowerCase();
-    if (!q) return voices;
-    return voices.filter((v) =>
-      v.name.toLowerCase().includes(q) ||
-      Object.values(v.labels || {}).join(' ').toLowerCase().includes(q) ||
-      (v.category || '').toLowerCase().includes(q),
-    );
-  }, [voices, voiceSearch]);
+    return voices
+      .filter((v) => matchesAccess(v))
+      .filter((v) => !q ||
+        v.name.toLowerCase().includes(q) ||
+        Object.values(v.labels || {}).join(' ').toLowerCase().includes(q) ||
+        (v.category || '').toLowerCase().includes(q) ||
+        voiceAccess(v).includes(q),
+      )
+      .sort((a, b) => Number(canUseNow(b)) - Number(canUseNow(a)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voices, voiceSearch, accessFilter, hasPaidToken]);
+
+  const accountFreeCount = voices.filter((v) => canUseNow(v)).length;
+  const accountSubscribeCount = voices.length - accountFreeCount;
 
   const languages = useMemo(() => {
     if (selectedModel?.languages && selectedModel.languages.length > 0) {
@@ -219,6 +244,14 @@ export default function Generator({
 
   useEffect(() => {
     if (voiceTab !== 'library' || !hasActiveToken) return;
+    if (accessFilter === 'free' && !hasPaidToken) {
+      setLibraryVoices([]);
+      setLibraryHasMore(false);
+      setLibraryTotal(0);
+      setLibraryError(null);
+      setLibraryLoading(false);
+      return;
+    }
     const reqId = ++libraryReqRef.current;
     const timer = window.setTimeout(async () => {
       setLibraryLoading(true);
@@ -249,7 +282,7 @@ export default function Generator({
       }
     }, 400);
     return () => window.clearTimeout(timer);
-  }, [voiceTab, hasActiveToken, librarySearch, libraryLanguage, libraryGender, libraryAge, libraryCategory, librarySort, libraryPage, libraryPageSize]);
+  }, [voiceTab, hasActiveToken, hasPaidToken, accessFilter, librarySearch, libraryLanguage, libraryGender, libraryAge, libraryCategory, librarySort, libraryPage, libraryPageSize]);
 
   function selectVoice(voice: Voice) {
     setSelectedVoiceId(voice.voice_id);
@@ -257,14 +290,24 @@ export default function Generator({
     if (voice.labels?.language && voice.labels.language !== 'en') setLanguageCode(voice.labels.language);
   }
 
+  function accessBadge(v: Voice) {
+    if (voiceAccess(v) === 'free') return <span className="access-badge free">FREE</span>;
+    if (hasPaidToken) return <span className="access-badge paid">BISA DIPAKAI</span>;
+    return <span className="access-badge subscribe">SUBSCRIBE</span>;
+  }
+
   function renderVoiceRow(v: Voice) {
     const labels = v.labels || {};
     const meta = [labels.language, labels.accent, labels.gender, labels.age, labels.use_case].filter(Boolean).join(' · ');
+    const category = v.library_category || v.category;
     return (
       <div key={v.voice_id} className={`voice-row${v.voice_id === selectedVoiceId ? ' selected' : ''}`} role="option" aria-selected={v.voice_id === selectedVoiceId}>
         <button type="button" className="grow" style={{ background: 'none', border: 'none', color: 'inherit', textAlign: 'left', padding: 0 }} onClick={() => selectVoice(v)}>
-          <div className="voice-name">{v.name}</div>
-          <div className="voice-meta">{meta || v.category || '—'}{v.category ? ` · ${v.category}` : ''}</div>
+          <div className="voice-name-row">
+            <span className="voice-name">{v.name}</span>
+            {accessBadge(v)}
+          </div>
+          <div className="voice-meta">{meta || category || '—'}{category ? ` · ${category}` : ''}</div>
         </button>
         {v.preview_url && (
           <button type="button" className="voice-play" title="Dengar contoh suara" onClick={() => togglePreview(v)}>
@@ -273,6 +316,37 @@ export default function Generator({
         )}
       </div>
     );
+  }
+
+  function renderVoiceGroups(list: Voice[], totalList: Voice[] = list) {
+    const groups = [
+      {
+        key: 'free',
+        title: hasPaidToken ? 'Bisa dipakai sekarang' : 'Free — bisa dipakai sekarang',
+        desc: hasPaidToken ? 'Suara free dan library yang terbuka oleh token berbayar.' : 'Suara premade/milik akun yang bisa generate lewat API akun free.',
+        voices: list.filter((v) => canUseNow(v)),
+        total: totalList.filter((v) => canUseNow(v)).length,
+      },
+      {
+        key: 'subscribe',
+        title: 'Perlu subscribe',
+        desc: 'Library/professional voice: preview bisa, generate lewat API butuh plan berbayar.',
+        voices: list.filter((v) => !canUseNow(v)),
+        total: totalList.filter((v) => !canUseNow(v)).length,
+      },
+    ];
+    return groups.filter((g) => g.voices.length > 0).map((g) => (
+      <div key={g.key} className="voice-group">
+        <div className="voice-group-head">
+          <span className={`access-badge ${g.key === 'free' ? 'free' : 'subscribe'}`}>{g.key === 'free' ? 'FREE' : 'SUBSCRIBE'}</span>
+          <div>
+            <strong>{g.title}</strong>
+            <span>{g.total.toLocaleString('id-ID')} suara · {g.desc}</span>
+          </div>
+        </div>
+        {g.voices.map(renderVoiceRow)}
+      </div>
+    ));
   }
 
   function togglePreview(voice: Voice) {
@@ -499,7 +573,7 @@ export default function Generator({
           <span className={`chip ${voicesSource === 'api' ? 'ok' : 'warn'}`} style={{ fontSize: 11 }}>
             {voiceTab === 'library'
               ? `${libraryTotal !== null ? formatNumber(libraryTotal) + ' suara library' : libraryVoices.length + ' suara di halaman ini'}`
-              : voicesSource === 'api' ? `${voices.length} suara akun + library Indonesia` : 'suara demo publik — tambah token untuk semua suara'}
+              : voicesSource === 'api' ? `${accountFreeCount} free · ${accountSubscribeCount} subscribe` : 'suara demo publik — tambah token untuk semua suara'}
           </span>
           <button type="button" className="btn sm" style={{ marginLeft: 'auto' }} onClick={loadVoicesAndModels} disabled={voicesLoading}>
             {voicesLoading ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />} Muat ulang suara
@@ -513,6 +587,17 @@ export default function Generator({
             Voice Library semua bahasa
           </button>
         </div>
+        <div className="seg access-tabs" role="tablist" aria-label="Filter akses suara">
+          <button type="button" role="tab" aria-selected={accessFilter === 'all'} className={accessFilter === 'all' ? 'active' : ''} onClick={() => { setAccessFilter('all'); setVoiceLimit(60); setLibraryPage(0); }}>
+            Semua
+          </button>
+          <button type="button" role="tab" aria-selected={accessFilter === 'free'} className={accessFilter === 'free' ? 'active' : ''} onClick={() => { setAccessFilter('free'); setVoiceLimit(60); setLibraryPage(0); }}>
+            Free / bisa dipakai
+          </button>
+          <button type="button" role="tab" aria-selected={accessFilter === 'subscribe'} className={accessFilter === 'subscribe' ? 'active' : ''} onClick={() => { setAccessFilter('subscribe'); setVoiceLimit(60); setLibraryPage(0); }}>
+            Perlu subscribe
+          </button>
+        </div>
 
         {voiceTab === 'account' ? (
           <>
@@ -521,8 +606,8 @@ export default function Generator({
               <input className="inp" placeholder="Cari suara… (nama / bahasa / aksen), misal: indonesia, javanese, female" value={voiceSearch} onChange={(e) => { setVoiceSearch(e.target.value); setVoiceLimit(60); }} />
             </div>
             <div className="voice-list" role="listbox" aria-label="Daftar suara akun">
-              {filteredVoices.length === 0 && <div className="empty-state small">Tidak ada suara cocok dengan pencarian.</div>}
-              {filteredVoices.slice(0, voiceLimit).map(renderVoiceRow)}
+              {filteredVoices.length === 0 && <div className="empty-state small">Tidak ada suara cocok dengan pencarian/filter akses.</div>}
+              {renderVoiceGroups(filteredVoices.slice(0, voiceLimit), filteredVoices)}
               {filteredVoices.length > voiceLimit && (
                 <button type="button" className="btn sm block" onClick={() => setVoiceLimit((v) => v + 120)}>
                   Tampilkan lebih banyak ({filteredVoices.length - voiceLimit} suara lagi)
@@ -597,13 +682,21 @@ export default function Generator({
               </label>
             </div>
             <div className="field-hint" style={{ marginTop: 8 }}>
-              Preview bisa didengar semua akun. Generate memakai library voice lewat API membutuhkan plan ElevenLabs berbayar; akun free akan ditolak upstream.
+              {hasPaidToken
+                ? 'Token berbayar terdeteksi: library voice masuk grup bisa dipakai sekarang.'
+                : 'Semua Voice Library masuk grup Perlu subscribe untuk generate lewat API akun free. Preview tetap bisa didengar.'}
             </div>
             <div className="voice-list" role="listbox" aria-label="Daftar Voice Library">
               {libraryLoading && <div className="empty-state small"><Loader2 size={14} className="spin" /> Memuat Voice Library…</div>}
               {!libraryLoading && libraryError && <div className="empty-state small">{libraryError}</div>}
-              {!libraryLoading && !libraryError && libraryVoices.length === 0 && <div className="empty-state small">Tidak ada suara cocok dengan filter.</div>}
-              {!libraryLoading && libraryVoices.map(renderVoiceRow)}
+              {!libraryLoading && !libraryError && libraryVoices.length === 0 && (
+                <div className="empty-state small">
+                  {accessFilter === 'free' && !hasPaidToken
+                    ? 'Tidak ada Voice Library yang free untuk generate lewat API. Pilih tab Akun + Indonesia lalu filter Free, atau tambahkan token berbayar.'
+                    : 'Tidak ada suara cocok dengan filter.'}
+                </div>
+              )}
+              {!libraryLoading && renderVoiceGroups(libraryVoices)}
             </div>
             <div className="library-pagination">
               <button type="button" className="btn sm" disabled={libraryLoading || libraryPage === 0} onClick={() => setLibraryPage((p) => Math.max(0, p - 1))}>
@@ -624,7 +717,9 @@ export default function Generator({
           <div className="text-meta">
             <span>Voice terpilih: <strong style={{ color: 'var(--text)' }}>{selectedVoice.name}</strong></span>
             <span className="mono dim" style={{ fontSize: 11.5 }}>{selectedVoiceId}</span>
+            {accessBadge(selectedVoice)}
             {selectedVoice.settings && <span className="chip">punya tuning bawaan</span>}
+            {!canUseNow(selectedVoice) && <span className="chip warn">Generate butuh token berbayar</span>}
           </div>
         )}
       </div>
