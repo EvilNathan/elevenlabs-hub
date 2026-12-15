@@ -1138,6 +1138,10 @@ async function proxyElevenLabs(req, res, upstreamPath) {
           'xi-api-key': t.key,
           ...(req.headers['content-type'] ? { 'Content-Type': req.headers['content-type'] } : {}),
           Accept: req.headers.accept || '*/*',
+          // Header khusus ElevenLabs diteruskan (mis. xi-workspace-id untuk
+          // endpoint reception), tetapi kredensial pemanggil tidak.
+          ...(req.headers['xi-workspace-id'] ? { 'xi-workspace-id': req.headers['xi-workspace-id'] } : {}),
+          ...(req.headers['accept-language'] ? { 'Accept-Language': req.headers['accept-language'] } : {}),
         },
         body: ['GET', 'HEAD'].includes(req.method) ? undefined : bodyBuf || undefined,
         signal: AbortSignal.timeout(55_000),
