@@ -94,6 +94,21 @@ export default function Generator({
   const [voices, setVoices] = useState<Voice[]>(DEMO_VOICES);
   const [voicesSource, setVoicesSource] = useState<'api' | 'demo'>('demo');
   const [voicesLoading, setVoicesLoading] = useState(false);
+  const [voiceTab, setVoiceTab] = useState<'account' | 'library'>('account');
+  const [libraryVoices, setLibraryVoices] = useState<Voice[]>([]);
+  const [libraryLoading, setLibraryLoading] = useState(false);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
+  const [librarySearch, setLibrarySearch] = useState('');
+  const [libraryLanguage, setLibraryLanguage] = useState('');
+  const [libraryGender, setLibraryGender] = useState('');
+  const [libraryAge, setLibraryAge] = useState('');
+  const [libraryCategory, setLibraryCategory] = useState('');
+  const [librarySort, setLibrarySort] = useState('trending');
+  const [libraryPage, setLibraryPage] = useState(0);
+  const [libraryPageSize, setLibraryPageSize] = useState(30);
+  const [libraryHasMore, setLibraryHasMore] = useState(false);
+  const [libraryTotal, setLibraryTotal] = useState<number | null>(null);
+  const libraryReqRef = useRef(0);
   const [selectedVoiceId, setSelectedVoiceId] = useState<string>(DEMO_VOICES[0].voice_id);
 
   const [models, setModels] = useState<VoiceModel[]>(FALLBACK_MODELS);
@@ -201,6 +216,64 @@ export default function Generator({
     if (hasActiveToken) loadVoicesAndModels();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasActiveToken]);
+
+  useEffect(() => {
+    if (voiceTab !== 'library' || !hasActiveToken) return;
+    const reqId = ++libraryReqRef.current;
+    const timer = window.setTimeout(async () => {
+      setLibraryLoading(true);
+      setLibraryError(null);
+      try {
+        const result = await api.searchVoiceLibrary({
+          search: librarySearch.trim(),
+          language: libraryLanguage,
+          gender: libraryGender,
+          age: libraryAge,
+          category: libraryCategory,
+          sort: librarySort,
+          page: libraryPage,
+          pageSize: libraryPageSize,
+        });
+        if (libraryReqRef.current !== reqId) return;
+        setLibraryVoices(result.voices);
+        setLibraryHasMore(result.hasMore);
+        setLibraryTotal(result.totalCount);
+      } catch (e) {
+        if (libraryReqRef.current !== reqId) return;
+        setLibraryVoices([]);
+        setLibraryHasMore(false);
+        setLibraryTotal(null);
+        setLibraryError(e instanceof Error ? e.message : 'Gagal memuat Voice Library');
+      } finally {
+        if (libraryReqRef.current === reqId) setLibraryLoading(false);
+      }
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [voiceTab, hasActiveToken, librarySearch, libraryLanguage, libraryGender, libraryAge, libraryCategory, librarySort, libraryPage, libraryPageSize]);
+
+  function selectVoice(voice: Voice) {
+    setSelectedVoiceId(voice.voice_id);
+    setVoices((prev) => (prev.some((v) => v.voice_id === voice.voice_id) ? prev : [voice, ...prev]));
+    if (voice.labels?.language && voice.labels.language !== 'en') setLanguageCode(voice.labels.language);
+  }
+
+  function renderVoiceRow(v: Voice) {
+    const labels = v.labels || {};
+    const meta = [labels.language, labels.accent, labels.gender, labels.age, labels.use_case].filter(Boolean).join(' · ');
+    return (
+      <div key={v.voice_id} className={`voice-row${v.voice_id === selectedVoiceId ? ' selected' : ''}`} role="option" aria-selected={v.voice_id === selectedVoiceId}>
+        <button type="button" className="grow" style={{ background: 'none', border: 'none', color: 'inherit', textAlign: 'left', padding: 0 }} onClick={() => selectVoice(v)}>
+          <div className="voice-name">{v.name}</div>
+          <div className="voice-meta">{meta || v.category || '—'}{v.category ? ` · ${v.category}` : ''}</div>
+        </button>
+        {v.preview_url && (
+          <button type="button" className="voice-play" title="Dengar contoh suara" onClick={() => togglePreview(v)}>
+            {previewPlayingId === v.voice_id ? <Pause size={13} /> : <Play size={13} />}
+          </button>
+        )}
+      </div>
+    );
+  }
 
   function togglePreview(voice: Voice) {
     if (!voice.preview_url) return;
@@ -424,41 +497,129 @@ export default function Generator({
         <div className="flex-row" style={{ marginBottom: 7 }}>
           <span className="field-label" style={{ margin: 0 }}>Suara (voice)</span>
           <span className={`chip ${voicesSource === 'api' ? 'ok' : 'warn'}`} style={{ fontSize: 11 }}>
-            {voicesSource === 'api' ? `${voices.length} suara akun + library Indonesia` : 'suara demo publik — tambah token untuk semua suara'}
+            {voiceTab === 'library'
+              ? `${libraryTotal !== null ? formatNumber(libraryTotal) + ' suara library' : libraryVoices.length + ' suara di halaman ini'}`
+              : voicesSource === 'api' ? `${voices.length} suara akun + library Indonesia` : 'suara demo publik — tambah token untuk semua suara'}
           </span>
           <button type="button" className="btn sm" style={{ marginLeft: 'auto' }} onClick={loadVoicesAndModels} disabled={voicesLoading}>
             {voicesLoading ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />} Muat ulang suara
           </button>
         </div>
-        <div className="voice-search-wrap">
-          <Search size={16} />
-          <input className="inp" placeholder="Cari suara… (nama / bahasa / aksen), misal: indonesia, javanese, female" value={voiceSearch} onChange={(e) => { setVoiceSearch(e.target.value); setVoiceLimit(60); }} />
+        <div className="seg voice-tabs" role="tablist" aria-label="Sumber suara">
+          <button type="button" role="tab" aria-selected={voiceTab === 'account'} className={voiceTab === 'account' ? 'active' : ''} onClick={() => setVoiceTab('account')}>
+            Akun + Indonesia
+          </button>
+          <button type="button" role="tab" aria-selected={voiceTab === 'library'} className={voiceTab === 'library' ? 'active' : ''} onClick={() => setVoiceTab('library')}>
+            Voice Library semua bahasa
+          </button>
         </div>
-        <div className="voice-list" role="listbox" aria-label="Daftar suara">
-          {filteredVoices.length === 0 && <div className="empty-state small">Tidak ada suara cocok dengan pencarian.</div>}
-          {filteredVoices.slice(0, voiceLimit).map((v) => {
-            const labels = v.labels || {};
-            const meta = [labels.language, labels.accent, labels.gender, labels.age, labels.use_case].filter(Boolean).join(' · ');
-            return (
-              <div key={v.voice_id} className={`voice-row${v.voice_id === selectedVoiceId ? ' selected' : ''}`} role="option" aria-selected={v.voice_id === selectedVoiceId}>
-                <button type="button" className="grow" style={{ background: 'none', border: 'none', color: 'inherit', textAlign: 'left', padding: 0 }} onClick={() => setSelectedVoiceId(v.voice_id)}>
-                  <div className="voice-name">{v.name}</div>
-                  <div className="voice-meta">{meta || v.category || '—'}{v.category ? ` · ${v.category}` : ''}</div>
+
+        {voiceTab === 'account' ? (
+          <>
+            <div className="voice-search-wrap">
+              <Search size={16} />
+              <input className="inp" placeholder="Cari suara… (nama / bahasa / aksen), misal: indonesia, javanese, female" value={voiceSearch} onChange={(e) => { setVoiceSearch(e.target.value); setVoiceLimit(60); }} />
+            </div>
+            <div className="voice-list" role="listbox" aria-label="Daftar suara akun">
+              {filteredVoices.length === 0 && <div className="empty-state small">Tidak ada suara cocok dengan pencarian.</div>}
+              {filteredVoices.slice(0, voiceLimit).map(renderVoiceRow)}
+              {filteredVoices.length > voiceLimit && (
+                <button type="button" className="btn sm block" onClick={() => setVoiceLimit((v) => v + 120)}>
+                  Tampilkan lebih banyak ({filteredVoices.length - voiceLimit} suara lagi)
                 </button>
-                {v.preview_url && (
-                  <button type="button" className="voice-play" title="Dengar contoh suara" onClick={() => togglePreview(v)}>
-                    {previewPlayingId === v.voice_id ? <Pause size={13} /> : <Play size={13} />}
-                  </button>
-                )}
-              </div>
-            );
-          })}
-          {filteredVoices.length > voiceLimit && (
-            <button type="button" className="btn sm block" onClick={() => setVoiceLimit((v) => v + 120)}>
-              Tampilkan lebih banyak ({filteredVoices.length - voiceLimit} suara lagi)
-            </button>
-          )}
-        </div>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="voice-search-wrap">
+              <Search size={16} />
+              <input
+                className="inp"
+                placeholder="Cari di Voice Library… nama, aksen, atau deskripsi"
+                value={librarySearch}
+                onChange={(e) => { setLibrarySearch(e.target.value); setLibraryPage(0); }}
+              />
+            </div>
+            <div className="library-filters">
+              <label>
+                <span>Bahasa</span>
+                <select className="sel" value={libraryLanguage} onChange={(e) => { setLibraryLanguage(e.target.value); setLibraryPage(0); }}>
+                  <option value="">Semua bahasa</option>
+                  {STATIC_LANGUAGES.filter((l) => l.code !== 'auto').map((l) => (
+                    <option key={l.code} value={l.code}>{l.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span>Gender</span>
+                <select className="sel" value={libraryGender} onChange={(e) => { setLibraryGender(e.target.value); setLibraryPage(0); }}>
+                  <option value="">Semua</option>
+                  <option value="female">Female</option>
+                  <option value="male">Male</option>
+                  <option value="neutral">Neutral</option>
+                </select>
+              </label>
+              <label>
+                <span>Usia</span>
+                <select className="sel" value={libraryAge} onChange={(e) => { setLibraryAge(e.target.value); setLibraryPage(0); }}>
+                  <option value="">Semua</option>
+                  <option value="young">Young</option>
+                  <option value="middle_aged">Middle aged</option>
+                  <option value="old">Old</option>
+                </select>
+              </label>
+              <label>
+                <span>Kategori</span>
+                <select className="sel" value={libraryCategory} onChange={(e) => { setLibraryCategory(e.target.value); setLibraryPage(0); }}>
+                  <option value="">Semua</option>
+                  <option value="professional">Professional</option>
+                  <option value="famous">Famous</option>
+                  <option value="high_quality">High quality</option>
+                </select>
+              </label>
+              <label>
+                <span>Urutkan</span>
+                <select className="sel" value={librarySort} onChange={(e) => { setLibrarySort(e.target.value); setLibraryPage(0); }}>
+                  <option value="trending">Trending</option>
+                  <option value="usage_character_count_1y">Paling banyak dipakai</option>
+                  <option value="cloned_by_count">Paling banyak di-clone</option>
+                  <option value="created_date">Terbaru</option>
+                </select>
+              </label>
+              <label>
+                <span>Per halaman</span>
+                <select className="sel" value={libraryPageSize} onChange={(e) => { setLibraryPageSize(Number(e.target.value)); setLibraryPage(0); }}>
+                  <option value={30}>30</option>
+                  <option value={50}>50</option>
+                  <option value={100}>100</option>
+                </select>
+              </label>
+            </div>
+            <div className="field-hint" style={{ marginTop: 8 }}>
+              Preview bisa didengar semua akun. Generate memakai library voice lewat API membutuhkan plan ElevenLabs berbayar; akun free akan ditolak upstream.
+            </div>
+            <div className="voice-list" role="listbox" aria-label="Daftar Voice Library">
+              {libraryLoading && <div className="empty-state small"><Loader2 size={14} className="spin" /> Memuat Voice Library…</div>}
+              {!libraryLoading && libraryError && <div className="empty-state small">{libraryError}</div>}
+              {!libraryLoading && !libraryError && libraryVoices.length === 0 && <div className="empty-state small">Tidak ada suara cocok dengan filter.</div>}
+              {!libraryLoading && libraryVoices.map(renderVoiceRow)}
+            </div>
+            <div className="library-pagination">
+              <button type="button" className="btn sm" disabled={libraryLoading || libraryPage === 0} onClick={() => setLibraryPage((p) => Math.max(0, p - 1))}>
+                ← Sebelumnya
+              </button>
+              <span>
+                Halaman {libraryPage + 1}
+                {libraryTotal !== null ? ` dari ${Math.max(1, Math.ceil(libraryTotal / libraryPageSize)).toLocaleString('id-ID')}` : ''}
+                {libraryTotal !== null ? ` · ${formatNumber(libraryTotal)} suara` : ''}
+              </span>
+              <button type="button" className="btn sm" disabled={libraryLoading || !libraryHasMore} onClick={() => setLibraryPage((p) => p + 1)}>
+                Berikutnya →
+              </button>
+            </div>
+          </>
+        )}
         {selectedVoice && (
           <div className="text-meta">
             <span>Voice terpilih: <strong style={{ color: 'var(--text)' }}>{selectedVoice.name}</strong></span>

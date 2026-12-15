@@ -828,14 +828,44 @@ function normalizeSharedVoice(v) {
   };
 }
 
-async function getLibraryVoicesData() {
-  const hit = cache.get('library-voices-id');
-  if (hit && hit.expires > Date.now()) return { voices: hit.data, cached: true, hasMore: hit.hasMore };
-  const { res: upstreamRes } = await fetchWithRotation('/v1/shared-voices?page_size=100&language=id');
+async function getLibraryVoicesData(params = {}) {
+  const query = {
+    search: String(params.search || '').trim().slice(0, 100),
+    language: String(params.language || '').trim().toLowerCase(),
+    gender: String(params.gender || '').trim().toLowerCase(),
+    age: String(params.age || '').trim().toLowerCase(),
+    accent: String(params.accent || '').trim().slice(0, 50),
+    category: String(params.category || '').trim().toLowerCase(),
+    sort: String(params.sort || '').trim().toLowerCase(),
+    page: Math.max(0, Math.min(10_000, Number.parseInt(params.page, 10) || 0)),
+    pageSize: Math.max(1, Math.min(100, Number.parseInt(params.pageSize ?? params.page_size, 10) || 30)),
+  };
+  if (query.language && !/^[a-z]{2,3}(-[a-z]{2})?$/.test(query.language)) query.language = '';
+  if (!['', 'male', 'female', 'neutral'].includes(query.gender)) query.gender = '';
+  if (!['', 'young', 'middle_aged', 'old'].includes(query.age)) query.age = '';
+  if (!['', 'professional', 'famous', 'high_quality'].includes(query.category)) query.category = '';
+  if (!['', 'created_date', 'usage_character_count_1y', 'trending', 'cloned_by_count'].includes(query.sort)) query.sort = '';
+
+  const cacheKey = 'library-voices:' + JSON.stringify(query);
+  const hit = cache.get(cacheKey);
+  if (hit && hit.expires > Date.now()) {
+    return { voices: hit.data, cached: true, hasMore: hit.hasMore, totalCount: hit.totalCount, ...query };
+  }
+  const qs = new URLSearchParams({ page_size: String(query.pageSize), page: String(query.page) });
+  if (query.search) qs.set('search', query.search);
+  if (query.language) qs.set('language', query.language);
+  if (query.gender) qs.set('gender', query.gender);
+  if (query.age) qs.set('age', query.age);
+  if (query.accent) qs.set('accent', query.accent);
+  if (query.category) qs.set('category', query.category);
+  if (query.sort) qs.set('sort', query.sort);
+  const { res: upstreamRes } = await fetchWithRotation(`/v1/shared-voices?${qs}`);
   const body = await upstreamRes.json().catch(() => ({}));
   const voices = (body.voices || []).map(normalizeSharedVoice);
-  cache.set('library-voices-id', { data: voices, expires: Date.now() + 300_000, hasMore: Boolean(body.has_more) });
-  return { voices, cached: false, hasMore: Boolean(body.has_more) };
+  const hasMore = Boolean(body.has_more);
+  const totalCount = Number.isFinite(body.total_count) ? body.total_count : null;
+  cache.set(cacheKey, { data: voices, expires: Date.now() + 300_000, hasMore, totalCount });
+  return { voices, cached: false, hasMore, totalCount, ...query };
 }
 
 app.get('/api/voices', async (_req, res) => {
@@ -868,7 +898,7 @@ app.get('/api/models', async (_req, res) => {
 
 // Voices + models dalam satu panggilan (muat awal halaman Generate).
 app.get('/api/catalog', async (_req, res) => {
-  const [v, m, lib] = await Promise.allSettled([getVoicesData(), getModelsData(), getLibraryVoicesData()]);
+  const [v, m, lib] = await Promise.allSettled([getVoicesData(), getModelsData(), getLibraryVoicesData({ language: 'id', pageSize: 100 })]);
   res.json({
     voices: v.status === 'fulfilled' ? v.value.voices : [],
     voicesError: v.status === 'rejected' ? (v.reason?.message || 'Gagal memuat suara') : null,
@@ -878,6 +908,25 @@ app.get('/api/catalog', async (_req, res) => {
     models: m.status === 'fulfilled' ? m.value.models : [],
     modelsError: m.status === 'rejected' ? (m.reason?.message || 'Gagal memuat model') : null,
   });
+});
+
+// Pencarian Voice Library semua bahasa (server-side) + pagination.
+app.get('/api/voice-library', async (req, res) => {
+  try {
+    res.json(await getLibraryVoicesData({
+      search: req.query.search,
+      language: req.query.language,
+      gender: req.query.gender,
+      age: req.query.age,
+      accent: req.query.accent,
+      category: req.query.category,
+      sort: req.query.sort,
+      page: req.query.page,
+      pageSize: req.query.page_size,
+    }));
+  } catch (e) {
+    res.status(e.status || 502).json({ error: e.message, message: e.message, attempts: e.attempts || [] });
+  }
 });
 
 // ---------------------------------------------------------------- endpoint /v1 sendiri

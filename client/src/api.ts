@@ -66,6 +66,41 @@ export async function getCatalog(): Promise<{ voices: Voice[]; voicesError: stri
   return jsonOrThrow(await fetch('/api/catalog'));
 }
 
+export interface VoiceLibraryQuery {
+  search?: string;
+  language?: string;
+  gender?: string;
+  age?: string;
+  accent?: string;
+  category?: string;
+  sort?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface VoiceLibraryResult {
+  voices: Voice[];
+  hasMore: boolean;
+  totalCount: number | null;
+  page: number;
+  pageSize: number;
+  cached: boolean;
+}
+
+export async function searchVoiceLibrary(query: VoiceLibraryQuery): Promise<VoiceLibraryResult> {
+  const qs = new URLSearchParams();
+  if (query.search) qs.set('search', query.search);
+  if (query.language) qs.set('language', query.language);
+  if (query.gender) qs.set('gender', query.gender);
+  if (query.age) qs.set('age', query.age);
+  if (query.accent) qs.set('accent', query.accent);
+  if (query.category) qs.set('category', query.category);
+  if (query.sort) qs.set('sort', query.sort);
+  qs.set('page', String(query.page ?? 0));
+  qs.set('page_size', String(query.pageSize ?? 30));
+  return jsonOrThrow(await fetch(`/api/voice-library?${qs}`));
+}
+
 // ---------------------------------------------------------------- token sistem /v1
 export async function getApiTokens(): Promise<ApiToken[]> {
   const data = await jsonOrThrow<{ apiTokens: ApiToken[] }>(await fetch('/api/api-tokens'));
