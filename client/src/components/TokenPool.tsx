@@ -4,26 +4,11 @@ import {
   FlaskConical, Layers, AlertTriangle, CheckCircle2, FileUp,
 } from 'lucide-react';
 import type { PoolToken, Settings, Strategy, LogEntry } from '../types';
-import { formatNumber, formatReset } from '../constants';
+import { computeCurrentTokenId, formatNumber, formatReset } from '../constants';
 import { StatusBadge } from './ui';
 import * as api from '../api';
 
 type PushLog = (level: LogEntry['level'], msg: string) => void;
-
-/** Hitung token yang "sedang aktif" mengikuti strategi server (untuk badge UI). */
-export function computeCurrentTokenId(tokens: PoolToken[], settings: Settings): string | null {
-  const pool = tokens.filter((t) => t.enabled && t.status !== 'invalid');
-  if (!pool.length) return null;
-  let ordered = pool;
-  if (settings.strategy === 'most_remaining') {
-    ordered = [...pool].sort((a, b) => (b.quota?.remaining ?? Number.MAX_SAFE_INTEGER) - (a.quota?.remaining ?? Number.MAX_SAFE_INTEGER));
-  } else {
-    const idx = pool.findIndex((t) => t.id === settings.activeTokenId);
-    if (idx > 0) ordered = [...pool.slice(idx), ...pool.slice(0, idx)];
-  }
-  const usable = ordered.find((t) => t.status !== 'exhausted' && !(t.cooldownUntil && t.cooldownUntil > Date.now()));
-  return (usable || ordered[0])?.id ?? null;
-}
 
 function parseKeyPreview(text: string): string[] {
   const parts = text.split(/[\s,;]+/).map((s) => s.trim()).filter((s) => s.length >= 8);

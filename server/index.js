@@ -31,6 +31,8 @@ function emptyStore() {
     sessions: {}, // sha256(token) -> { createdAt, expiresAt }
     loginAttempts: {}, // ip -> { fails, lockedUntil }
     logs: [],
+    apiTokens: [], // token sistem untuk endpoint /v1 (bisa dicopy ulang sesudah login)
+    apiTokensInitialized: false,
   };
 }
 
@@ -43,6 +45,8 @@ function normalizeStore(parsed) {
     if (parsed.sessions && typeof parsed.sessions === 'object') s.sessions = parsed.sessions;
     if (parsed.loginAttempts && typeof parsed.loginAttempts === 'object') s.loginAttempts = parsed.loginAttempts;
     if (Array.isArray(parsed.logs)) s.logs = parsed.logs.slice(0, 150);
+    if (Array.isArray(parsed.apiTokens)) s.apiTokens = parsed.apiTokens;
+    s.apiTokensInitialized = parsed.apiTokensInitialized === true;
   }
   return s;
 }
@@ -75,17 +79,28 @@ function save() {
     allowOverwrite: true,
     contentType: 'application/json',
     cacheControlMaxAge: 60,
-  }));
+  })).then((r) => { storeLoadedAt = Date.now(); return r; });
   saveChain = p.catch(() => { /* rantai tetap jalan; error diteruskan ke pemanggil */ });
   return p;
 }
 
 let storeLoaded = false;
-async function ensureStoreFresh(reqPath) {
+let storeLoadedAt = 0;
+const STORE_CACHE_MS = 15_000;
+async function ensureStoreFresh(reqPath, method = 'GET') {
   if (!USE_BLOB) return;
   await saveChain; // jangan timpa mutasi lokal yang belum tersimpan
-  // Generate TTS bisa lama; jangan ganti objek store di tengah jalan.
-  if (storeLoaded && reqPath === '/tts') return;
+  if (storeLoaded) {
+    // Generate TTS bisa lama; jangan ganti objek store di tengah jalan.
+    if (reqPath === '/tts' || reqPath.startsWith('/text-to-speech')) return;
+    // Baca biasa dilayani dari cache instance (maks 15 dtk) — reload Blob
+    // tiap request bikin API terasa berat di HP. Login, ganti password, dan
+    // mutasi selalu membaca store terbaru dulu.
+    const mustFresh =
+      reqPath === '/auth/login' || reqPath === '/auth/change-password' ||
+      (method !== 'GET' && /\/(tokens|settings|api-tokens|auth)\b/.test(reqPath));
+    if (!mustFresh && Date.now() - storeLoadedAt < STORE_CACHE_MS) return;
+  }
   const result = await blobGet(BLOB_PATH, { access: 'private', useCache: false });
   if (result && result.statusCode === 200 && result.stream) {
     store = normalizeStore(JSON.parse(await new Response(result.stream).text()));
@@ -93,7 +108,10 @@ async function ensureStoreFresh(reqPath) {
     store = emptyStore();
   }
   storeLoaded = true;
-  if (ensureAuth()) await save();
+  storeLoadedAt = Date.now();
+  const createdAuth = ensureAuth();
+  const createdToken = ensureSystemToken();
+  if (createdAuth || createdToken) await save();
 }
 
 const uid = () => crypto.randomUUID().slice(0, 8) + Date.now().toString(36);
@@ -132,7 +150,73 @@ function ensureAuth() {
   return true;
 }
 
-if (!USE_BLOB && ensureAuth()) save();
+// ---------------------------------------------------------------- token sistem /v1
+// Token untuk endpoint API sendiri (/v1/*). Yang pertama dibuat otomatis saat
+// store pertama kali dibuat (deploy baru), dan nilainya bisa dicopy kapan pun
+// dari halaman Pengaturan sesudah login — jadi disimpan utuh di store privat
+// yang sama dengan API key ElevenLabs. Bisa di-revoke / digenerate ulang.
+function newApiTokenValue() {
+  return 'elh_' + crypto.randomBytes(24).toString('base64url');
+}
+
+function makeApiToken(name, scopes = ['tts']) {
+  return {
+    id: uid(),
+    name: name || 'Token API',
+    token: newApiTokenValue(),
+    scopes,
+    createdAt: Date.now(),
+    lastUsedAt: null,
+    requests: 0,
+    revokedAt: null,
+  };
+}
+
+// Mengembalikan true bila token default baru dibuat (pemanggil perlu save()).
+function ensureSystemToken() {
+  if (store.apiTokensInitialized) return false;
+  store.apiTokensInitialized = true;
+  if (!store.apiTokens.length) {
+    store.apiTokens.push(makeApiToken('Default'));
+    console.log('  API: token sistem default dibuat (copy dari halaman Pengaturan).');
+  }
+  return true;
+}
+
+function publicApiToken(t) {
+  return {
+    id: t.id,
+    name: t.name,
+    token: t.token,
+    masked: maskKey(t.token),
+    scopes: Array.isArray(t.scopes) ? t.scopes : ['tts'],
+    createdAt: t.createdAt,
+    lastUsedAt: t.lastUsedAt || null,
+    requests: t.requests || 0,
+    revokedAt: t.revokedAt || null,
+  };
+}
+
+function findApiToken(req) {
+  const header = String(req.headers.authorization || '');
+  const presented = header.startsWith('Bearer ')
+    ? header.slice(7).trim()
+    : String(req.headers['x-api-key'] || '').trim();
+  if (!presented) return null;
+  const presentedBuf = Buffer.from(presented);
+  for (const t of store.apiTokens) {
+    if (t.revokedAt) continue;
+    const known = Buffer.from(String(t.token || ''));
+    if (known.length === presentedBuf.length && crypto.timingSafeEqual(known, presentedBuf)) return t;
+  }
+  return null;
+}
+
+if (!USE_BLOB) {
+  const createdAuth = ensureAuth();
+  const createdToken = ensureSystemToken();
+  if (createdAuth || createdToken) save();
+}
 
 function parseCookies(req) {
   const out = {};
@@ -341,6 +425,11 @@ app.set('trust proxy', process.env.VERCEL ? true : 'loopback');
 // Dashboard ini same-origin (Vite proxy / build statis). CORS hanya untuk
 // origin lokal saat development — bukan terbuka untuk semua situs.
 app.use(cors((req, callback) => {
+  // Endpoint /v1 dipanggil pakai token sistem (Bearer), bukan cookie —
+  // boleh dari origin mana pun, tanpa credentials.
+  if (req.path.startsWith('/v1/') || req.path === '/v1') {
+    return callback(null, { credentials: false, origin: true });
+  }
   const origin = req.headers.origin;
   let ok = !origin;
   if (origin) {
@@ -351,6 +440,9 @@ app.use(cors((req, callback) => {
   }
   callback(null, { credentials: true, origin: ok });
 }));
+// Wrap API ElevenLabs meneruskan body apa adanya (termasuk upload multipart
+// untuk voice cloning / speech-to-text). Di Vercel batas body fungsi ±4,5 MB.
+app.use(['/v1', '/v2', '/api/elevenlabs'], express.raw({ type: '*/*', limit: '50mb' }));
 app.use(express.json({ limit: '5mb' }));
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -365,7 +457,7 @@ const PUBLIC_API = new Set(['POST /auth/login', 'GET /auth/me', 'GET /health']);
 app.use('/api', async (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
-    await ensureStoreFresh(req.path);
+    await ensureStoreFresh(req.path, req.method);
   } catch (e) {
     console.error('Gagal memuat store:', e);
     return res.status(503).json({ error: 'Penyimpanan server sedang tidak bisa diakses. Coba lagi sebentar.', message: 'Penyimpanan tidak bisa diakses.' });
@@ -373,6 +465,31 @@ app.use('/api', async (req, res, next) => {
   if (PUBLIC_API.has(`${req.method} ${req.path}`)) return next();
   if (getSession(req)) return next();
   return res.status(401).json({ error: 'Belum login. Masuk dulu untuk memakai dashboard.', message: 'Belum login.', code: 'unauthorized' });
+});
+
+// Endpoint /v1: wajib token sistem (Authorization: Bearer elh_… atau
+// x-api-key), kecuali health. Token dibuat/dicopy/di-revoke dari Pengaturan.
+app.use(['/v1', '/v2'], async (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    await ensureStoreFresh(req.path, req.method);
+  } catch (e) {
+    console.error('Gagal memuat store:', e);
+    return res.status(503).json({ error: 'Penyimpanan server sedang tidak bisa diakses.', message: 'Penyimpanan tidak bisa diakses.' });
+  }
+  if (req.method === 'GET' && req.path === '/health') return next();
+  const apiToken = findApiToken(req);
+  if (!apiToken) {
+    return res.status(401).json({
+      error: 'Token API tidak valid atau sudah di-revoke. Pakai header Authorization: Bearer <token sistem>.',
+      message: 'Token API tidak valid.',
+      code: 'invalid_api_token',
+    });
+  }
+  req.apiToken = apiToken;
+  apiToken.lastUsedAt = Date.now();
+  apiToken.requests = (apiToken.requests || 0) + 1;
+  next();
 });
 
 // --- auth routes
@@ -444,6 +561,64 @@ app.get('/api/health', (req, res) => {
 });
 
 app.get('/api/logs', (_req, res) => res.json({ logs: store.logs }));
+
+// Satu panggilan untuk muat awal dashboard (hemat request di HP).
+app.get('/api/bootstrap', (_req, res) => res.json({
+  tokens: store.tokens.map(publicToken),
+  settings: store.settings,
+  logs: store.logs.slice(0, 60),
+  passwordIsDefault: Boolean(store.auth.passwordIsDefault),
+}));
+
+// --- token sistem untuk endpoint /v1 (hanya sesudah login dashboard;
+// nilai token utuh dikembalikan supaya bisa dicopy kapan pun)
+app.get('/api/api-tokens', (_req, res) => res.json({ apiTokens: store.apiTokens.map(publicApiToken) }));
+
+app.post('/api/api-tokens', async (req, res) => {
+  const name = String(req.body?.name || '').trim().slice(0, 60) || 'Token API';
+  const t = makeApiToken(name);
+  store.apiTokens.push(t);
+  addLog('info', `Token sistem "${name}" dibuat`);
+  await save();
+  res.json({ apiToken: publicApiToken(t) });
+});
+
+app.post('/api/api-tokens/:id/revoke', async (req, res) => {
+  const t = store.apiTokens.find((x) => x.id === req.params.id);
+  if (!t) return res.status(404).json({ error: 'Token sistem tidak ditemukan.', message: 'Token tidak ditemukan.' });
+  t.revokedAt = Date.now();
+  addLog('warn', `Token sistem "${t.name}" di-revoke`);
+  await save();
+  res.json({ apiToken: publicApiToken(t) });
+});
+
+app.post('/api/api-tokens/:id/activate', async (req, res) => {
+  const t = store.apiTokens.find((x) => x.id === req.params.id);
+  if (!t) return res.status(404).json({ error: 'Token sistem tidak ditemukan.', message: 'Token tidak ditemukan.' });
+  t.revokedAt = null;
+  addLog('info', `Token sistem "${t.name}" diaktifkan lagi`);
+  await save();
+  res.json({ apiToken: publicApiToken(t) });
+});
+
+app.post('/api/api-tokens/:id/regenerate', async (req, res) => {
+  const t = store.apiTokens.find((x) => x.id === req.params.id);
+  if (!t) return res.status(404).json({ error: 'Token sistem tidak ditemukan.', message: 'Token tidak ditemukan.' });
+  t.token = newApiTokenValue();
+  t.revokedAt = null;
+  addLog('warn', `Token sistem "${t.name}" digenerate ulang (nilai lama tidak berlaku)`);
+  await save();
+  res.json({ apiToken: publicApiToken(t) });
+});
+
+app.delete('/api/api-tokens/:id', async (req, res) => {
+  const i = store.apiTokens.findIndex((x) => x.id === req.params.id);
+  if (i < 0) return res.status(404).json({ error: 'Token sistem tidak ditemukan.', message: 'Token tidak ditemukan.' });
+  const [removed] = store.apiTokens.splice(i, 1);
+  addLog('warn', `Token sistem "${removed.name}" dihapus`);
+  await save();
+  res.json({ ok: true });
+});
 
 app.get('/api/settings', (_req, res) => res.json({ settings: store.settings }));
 
@@ -608,44 +783,140 @@ async function fetchWithRotation(pathname, acceptJson = true) {
   throw err;
 }
 
+async function getVoicesData() {
+  const hit = cache.get('voices');
+  if (hit && hit.expires > Date.now()) return { voices: hit.data, cached: true, fromToken: hit.from };
+  const { res: upstreamRes, token } = await fetchWithRotation('/v1/voices');
+  const body = await upstreamRes.json().catch(() => ({}));
+  const voices = body.voices || [];
+  cache.set('voices', { data: voices, expires: Date.now() + 60_000, from: maskKey(token.key) });
+  return { voices, cached: false, fromToken: maskKey(token.key) };
+}
+
 app.get('/api/voices', async (_req, res) => {
-  const cacheKey = 'voices';
-  const hit = cache.get(cacheKey);
-  if (hit && hit.expires > Date.now()) return res.json({ voices: hit.data, cached: true, fromToken: hit.from });
   try {
-    const { res: upstreamRes, token } = await fetchWithRotation('/v1/voices');
-    const body = await upstreamRes.json().catch(() => ({}));
-    const voices = body.voices || [];
-    cache.set(cacheKey, { data: voices, expires: Date.now() + 60_000, from: maskKey(token.key) });
-    res.json({ voices, cached: false, fromToken: maskKey(token.key) });
+    res.json(await getVoicesData());
   } catch (e) {
     res.status(e.status || 502).json({ error: e.message, message: e.message, attempts: e.attempts || [] });
   }
 });
+
+async function getModelsData() {
+  const hit = cache.get('models');
+  if (hit && hit.expires > Date.now()) return { models: hit.data, cached: true };
+  const { res: upstreamRes } = await fetchWithRotation('/v1/models');
+  const body = await upstreamRes.json().catch(() => ({}));
+  // API bisa menjawab array polos [...] atau { models: [...] } tergantung versi — tangani dua-duanya
+  const list = Array.isArray(body) ? body : (body.models || []);
+  const models = list.filter((m) => m.can_do_text_to_speech !== false);
+  cache.set('models', { data: models, expires: Date.now() + 300_000, from: 'models' });
+  return { models, cached: false };
+}
 
 app.get('/api/models', async (_req, res) => {
-  const cacheKey = 'models';
-  const hit = cache.get(cacheKey);
-  if (hit && hit.expires > Date.now()) return res.json({ models: hit.data, cached: true });
   try {
-    const { res: upstreamRes } = await fetchWithRotation('/v1/models');
-    const body = await upstreamRes.json().catch(() => ({}));
-    // API bisa menjawab array polos [...] atau { models: [...] } tergantung versi — tangani dua-duanya
-    const list = Array.isArray(body) ? body : (body.models || []);
-    const models = list.filter((m) => m.can_do_text_to_speech !== false);
-    cache.set(cacheKey, { data: models, expires: Date.now() + 300_000, from: cacheKey });
-    res.json({ models, cached: false });
+    res.json(await getModelsData());
   } catch (e) {
     res.status(e.status || 502).json({ error: e.message, message: e.message, attempts: e.attempts || [] });
   }
 });
 
-// --- TTS dengan auto-rotate
-app.post('/api/tts', async (req, res) => {
-  const {
-    voiceId, text, modelId, languageCode, outputFormat,
-    voiceSettings, useCustomSettings, seed, applyTextNormalization,
-  } = req.body || {};
+// Voices + models dalam satu panggilan (muat awal halaman Generate).
+app.get('/api/catalog', async (_req, res) => {
+  const [v, m] = await Promise.allSettled([getVoicesData(), getModelsData()]);
+  res.json({
+    voices: v.status === 'fulfilled' ? v.value.voices : [],
+    voicesError: v.status === 'rejected' ? (v.reason?.message || 'Gagal memuat suara') : null,
+    models: m.status === 'fulfilled' ? m.value.models : [],
+    modelsError: m.status === 'rejected' ? (m.reason?.message || 'Gagal memuat model') : null,
+  });
+});
+
+// ---------------------------------------------------------------- endpoint /v1 sendiri
+function poolSummary() {
+  const enabled = store.tokens.filter((t) => t.enabled !== false);
+  const remaining = enabled.reduce((sum, t) => sum + (t.quota?.remaining ?? 0), 0);
+  const used = enabled.reduce((sum, t) => sum + (t.quota?.used ?? 0), 0);
+  const limit = enabled.reduce((sum, t) => sum + (t.quota?.limit ?? 0), 0);
+  return {
+    tokens: store.tokens.length,
+    activeTokens: enabled.filter((t) => t.status === 'active').length,
+    strategy: store.settings.strategy,
+    character_count: used,
+    character_limit: limit,
+    characters_remaining: remaining,
+  };
+}
+
+app.get('/v1/health', (_req, res) => res.json({ ok: true, service: 'elevenlabs-hub' }));
+
+app.get('/v1', (req, res) => res.json({
+  ok: true,
+  service: 'elevenlabs-hub',
+  auth: 'Authorization: Bearer <token sistem> (copy dari Pengaturan sesudah login)',
+  endpoints: [
+    'POST /v1/text-to-speech/:voiceId',
+    'POST /v1/text-to-speech  { voiceId, text, modelId, ... }',
+    'POST /v1/tts  { voiceId, text, ... }',
+    'GET  /v1/voices',
+    'GET  /v1/models',
+    'GET  /v1/user',
+    'GET  /v1/user/subscription',
+    'GET  /v1/pool',
+    'ALL  /v1/<endpoint ElevenLabs apa pun>  (passthrough + rotasi token pool)',
+    'ALL  /v2/<endpoint ElevenLabs apa pun>  (passthrough + rotasi token pool)',
+  ],
+  pool: poolSummary(),
+}));
+
+app.get('/v1/voices', async (_req, res) => {
+  try {
+    const data = await getVoicesData();
+    res.json({ voices: data.voices });
+  } catch (e) {
+    res.status(e.status || 502).json({ error: e.message, message: e.message, attempts: e.attempts || [] });
+  }
+});
+
+app.get('/v1/models', async (_req, res) => {
+  try {
+    const data = await getModelsData();
+    res.json(data.models);
+  } catch (e) {
+    res.status(e.status || 502).json({ error: e.message, message: e.message, attempts: e.attempts || [] });
+  }
+});
+
+app.get('/v1/user', (_req, res) => res.json({ pool: poolSummary(), tokens: store.tokens.map(publicToken) }));
+app.get('/v1/user/subscription', (_req, res) => res.json(poolSummary()));
+app.get('/v1/pool', (_req, res) => res.json({ pool: poolSummary(), tokens: store.tokens.map(publicToken) }));
+
+function reqJson(req) {
+  if (Buffer.isBuffer(req.body)) {
+    try { return JSON.parse(req.body.toString('utf8') || '{}'); } catch { return {}; }
+  }
+  return req.body || {};
+}
+
+// --- TTS dengan auto-rotate (dashboard /api/tts + endpoint /v1 sendiri)
+async function handleTts(req, res) {
+  const body = reqJson(req);
+  const vs = body.voice_settings || body.voiceSettings || null;
+  const voiceId = req.params.voiceId || body.voiceId || body.voice_id;
+  const text = body.text;
+  const modelId = body.modelId || body.model_id;
+  const languageCode = body.languageCode || body.language_code;
+  const outputFormat = body.outputFormat || body.output_format || req.query.output_format;
+  const voiceSettings = vs ? {
+    stability: vs.stability,
+    similarityBoost: vs.similarityBoost ?? vs.similarity_boost,
+    style: vs.style,
+    speakerBoost: vs.speakerBoost ?? vs.use_speaker_boost,
+    speed: vs.speed,
+  } : null;
+  const useCustomSettings = body.useCustomSettings ?? Boolean(vs);
+  const seed = body.seed;
+  const applyTextNormalization = body.applyTextNormalization || body.apply_text_normalization;
 
   if (!voiceId) return res.status(400).json({ error: 'Pilih suara (voice) dulu.', message: 'Pilih suara (voice) dulu.' });
   if (!text || !String(text).trim()) return res.status(400).json({ error: 'Teks kosong. Isi teks yang mau dibacakan.', message: 'Teks kosong.' });
@@ -773,7 +1044,102 @@ app.post('/api/tts', async (req, res) => {
   addLog('error', `Generate gagal total setelah ${attempts.length} percobaan: ${msg}`);
   await save().catch(() => {});
   return res.status(status).json({ error: msg, message: msg, attempts });
-});
+}
+
+app.post('/api/tts', handleTts);
+app.post('/v1/tts', handleTts);
+app.post('/v1/text-to-speech', handleTts);
+app.post('/v1/text-to-speech/:voiceId', handleTts);
+
+// ---------------------------------------------------------------- wrap SEMUA API ElevenLabs
+// Passthrough generik: method, path, query, body (JSON/multipart/binary), dan
+// respons diteruskan apa adanya ke api.elevenlabs.io, tetapi xi-api-key diisi
+// dari token pool dan otomatis rotasi bila token invalid/habis/rate-limit.
+// Jadi semua fitur ElevenLabs (voices, cloning, STT, dubbing, history,
+// projects, sound-generation, user, dst) bisa dipakai lewat proyek ini.
+// Batas: endpoint websocket streaming tidak bisa lewat HTTP function, dan di
+// Vercel body request maksimal ±4,5 MB.
+async function proxyElevenLabs(req, res, upstreamPath) {
+  const query = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
+  const bodyBuf = Buffer.isBuffer(req.body) && req.body.length ? req.body : null;
+  let textLen = 0;
+  if (bodyBuf && String(req.headers['content-type'] || '').includes('json')) {
+    try { textLen = String(JSON.parse(bodyBuf.toString('utf8'))?.text || '').length; } catch { /* bukan JSON teks */ }
+  }
+  const { candidates } = pickCandidates(textLen);
+  const toTry = candidates.length ? candidates : orderedCandidates(store.settings.strategy);
+  if (!toTry.length) {
+    return res.status(503).json({
+      error: 'Belum ada token aktif di pool. Tambahkan API key ElevenLabs dulu di halaman Token Pool.',
+      message: 'Pool token kosong.',
+      attempts: [],
+    });
+  }
+  const attempts = [];
+  let mutated = false;
+  for (let i = 0; i < toTry.length; i++) {
+    const t = toTry[i];
+    let upstream;
+    try {
+      upstream = await fetch(BASE_URL + upstreamPath + query, {
+        method: req.method,
+        headers: {
+          'xi-api-key': t.key,
+          ...(req.headers['content-type'] ? { 'Content-Type': req.headers['content-type'] } : {}),
+          Accept: req.headers.accept || '*/*',
+        },
+        body: ['GET', 'HEAD'].includes(req.method) ? undefined : bodyBuf || undefined,
+        signal: AbortSignal.timeout(55_000),
+      });
+    } catch (e) {
+      attempts.push({ tokenId: t.id, masked: maskKey(t.key), status: 0, type: 'network', message: e.message });
+      addLog('warn', `Wrap ElevenLabs ${req.method} ${upstreamPath}: token ${maskKey(t.key)} error jaringan (${e.message})`);
+      mutated = true;
+      continue;
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    if (!upstream.ok) {
+      let detail = '';
+      try { detail = detailOf(JSON.parse(buf.toString('utf8'))); } catch { detail = buf.toString('utf8').slice(0, 200); }
+      const c = classifyError(upstream.status, detail);
+      attempts.push({ tokenId: t.id, masked: maskKey(t.key), status: upstream.status, type: c.type, message: detail });
+      if (c.type === 'invalid') { t.status = 'invalid'; mutated = true; }
+      if (c.type === 'exhausted') { t.status = 'exhausted'; if (t.quota) t.quota.remaining = 0; mutated = true; }
+      if (c.type === 'rate_limited') { t.status = 'rate_limited'; t.cooldownUntil = Date.now() + 60_000; mutated = true; }
+      if (c.rotatable && i < toTry.length - 1) {
+        addLog('warn', `Wrap ElevenLabs ${req.method} ${upstreamPath}: token ${maskKey(t.key)} gagal ${upstream.status} (${c.type}) → token berikutnya`);
+        mutated = true;
+        continue;
+      }
+    } else if (textLen > 0 && upstreamPath.includes('/text-to-speech')) {
+      t.stats = t.stats || { requests: 0, chars: 0 };
+      t.stats.requests += 1;
+      t.stats.chars += textLen;
+      t.lastUsedAt = Date.now();
+      if (t.quota) t.quota = { ...t.quota, remaining: Math.max(0, (t.quota.remaining ?? 0) - textLen), used: (t.quota.used ?? 0) + textLen };
+      mutated = true;
+    }
+    if (mutated) await save().catch(() => {});
+    res.status(upstream.status);
+    const ct = upstream.headers.get('content-type');
+    if (ct) res.setHeader('Content-Type', ct);
+    res.setHeader('X-Token-Id', t.id);
+    res.setHeader('X-Token-Masked', encodeURIComponent(maskKey(t.key)));
+    if (attempts.length) res.setHeader('X-Attempts', encodeURIComponent(JSON.stringify(attempts)));
+    return res.send(buf);
+  }
+  if (mutated) await save().catch(() => {});
+  return res.status(502).json({
+    error: 'Semua token di pool gagal dipakai untuk request ini.',
+    message: 'Semua token gagal.',
+    attempts,
+  });
+}
+
+app.all('/v1/*', (req, res) => proxyElevenLabs(req, res, '/v1/' + req.params[0]));
+app.all('/v2/*', (req, res) => proxyElevenLabs(req, res, '/v2/' + req.params[0]));
+// Untuk dashboard (sesi login): /api/elevenlabs/v1/... dan /api/elevenlabs/v2/...
+app.all('/api/elevenlabs/*', (req, res) => proxyElevenLabs(req, res, '/' + req.params[0]));
 
 function clampNum(v, min, max, fallback) {
   const n = Number(v);

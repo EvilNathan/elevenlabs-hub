@@ -1,18 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines, AudioWaveform, BarChart3, Coins, History as HistoryIcon, KeyRound,
   Loader2, LogOut, RefreshCw, Settings as SettingsIcon, ShieldAlert,
   TerminalSquare, Trash2,
 } from 'lucide-react';
 import type { HistoryEntry, LogEntry, PoolToken, Settings } from './types';
-import { formatNumber } from './constants';
+import { computeCurrentTokenId, formatNumber } from './constants';
 import * as api from './api';
 import { deleteAudio } from './idb';
-import TokenPool, { computeCurrentTokenId } from './components/TokenPool';
-import Generator from './components/Generator';
-import History from './components/History';
-import Login from './components/Login';
-import SettingsPage from './components/SettingsPage';
+
+// Code-split per halaman: bundle awal hanya shell + halaman pertama,
+// halaman lain dimuat saat pertama dibuka (lalu tetap ter-mount).
+const TokenPool = lazy(() => import('./components/TokenPool'));
+const Generator = lazy(() => import('./components/Generator'));
+const History = lazy(() => import('./components/History'));
+const Login = lazy(() => import('./components/Login'));
+const SettingsPage = lazy(() => import('./components/SettingsPage'));
 
 const HISTORY_KEY = 'elhub-history-v1';
 const MAX_HISTORY = 200;
@@ -59,6 +62,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [serverOnline, setServerOnline] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [visited, setVisited] = useState<Set<PageId>>(() => new Set([pageFromHash()]));
   const loadedRef = useRef(false);
 
   const pushLog = useCallback((level: LogEntry['level'], msg: string) => {
@@ -74,11 +78,13 @@ export default function App() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [t, s, serverLogs] = await Promise.all([api.getTokens(), api.getSettings(), api.getServerLogs()]);
+      const boot = await api.getBootstrap();
+      const t = boot.tokens;
       setTokens(t);
-      setSettings(s);
+      setSettings(boot.settings);
+      setPasswordIsDefault(boot.passwordIsDefault);
       setServerOnline(true);
-      if (serverLogs.length) setLogs(serverLogs.slice(0, 60));
+      if (boot.logs.length) setLogs(boot.logs.slice(0, 60));
       if (t.length && !loadedRef.current) pushLog('info', `${t.length} token dimuat dari pool`);
       loadedRef.current = true;
     } catch {
@@ -141,9 +147,14 @@ export default function App() {
   }, [history]);
 
   const navigate = useCallback((id: PageId) => {
+    setVisited((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
     if (pageFromHash() === id) setPage(id);
     else window.location.hash = `/${id}`;
   }, []);
+
+  useEffect(() => {
+    setVisited((prev) => (prev.has(page) ? prev : new Set(prev).add(page)));
+  }, [page]);
 
   async function handleLoginSuccess(isDefault: boolean) {
     setPasswordIsDefault(isDefault);
@@ -209,7 +220,11 @@ export default function App() {
   }
 
   if (authPhase === 'login') {
-    return <Login onSuccess={handleLoginSuccess} />;
+    return (
+      <Suspense fallback={<div className="login-shell"><div className="empty-state"><Loader2 size={30} className="spin" /> Memuat…</div></div>}>
+        <Login onSuccess={handleLoginSuccess} />
+      </Suspense>
+    );
   }
 
   const activePage = PAGES.find((p) => p.id === page) ?? PAGES[0];
@@ -319,7 +334,10 @@ export default function App() {
             <div className="empty-state"><Loader2 size={30} className="spin" /> Memuat token pool…</div>
           ) : (
             <>
-              {/* Halaman tetap ter-mount (disembunyikan) supaya isi form tidak hilang saat pindah halaman. */}
+              {/* Halaman dimuat saat pertama dibuka, lalu tetap ter-mount
+                  (disembunyikan) supaya isi form tidak hilang saat pindah. */}
+              <Suspense fallback={<div className="empty-state"><Loader2 size={30} className="spin" /> Memuat halaman…</div>}>
+              {visited.has('generate') && (
               <div hidden={page !== 'generate'}>
                 {tokens.length === 0 && (
                   <div className="alert info banner">
@@ -340,6 +358,8 @@ export default function App() {
                 />
               </div>
 
+              )}
+              {visited.has('tokens') && (
               <div hidden={page !== 'tokens'}>
                 <div className="stats-row">
                   <div className="stat-card">
@@ -372,6 +392,8 @@ export default function App() {
                 />
               </div>
 
+              )}
+              {visited.has('history') && (
               <div hidden={page !== 'history'}>
                 <History
                   entries={history}
@@ -383,6 +405,8 @@ export default function App() {
                 />
               </div>
 
+              )}
+              {visited.has('activity') && (
               <div hidden={page !== 'activity'}>
                 <section className="card" aria-labelledby="activity-title">
                   <div className="card-head">
@@ -418,7 +442,7 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="log-list tall">
-                      {visibleLogs.map((l) => (
+                      {visibleLogs.slice(0, 80).map((l) => (
                         <div key={l.id} className="log-item">
                           <span className="log-time mono">{new Date(l.ts).toLocaleTimeString('id-ID', { hour12: false })}</span>
                           <span className={`log-msg ${l.level}`}>{l.msg}</span>
@@ -429,6 +453,8 @@ export default function App() {
                 </section>
               </div>
 
+              )}
+              {visited.has('settings') && (
               <div hidden={page !== 'settings'}>
                 <SettingsPage
                   passwordIsDefault={passwordIsDefault}
@@ -440,12 +466,14 @@ export default function App() {
                   pushLog={pushLog}
                 />
               </div>
+              )}
+              </Suspense>
             </>
           )}
 
           <footer className="app-footer">
-            ElevenLabs Hub — API key tersimpan di <span className="mono">data/tokens.json</span> di mesin ini dan
-            dilindungi password login. Selalu patuhi ketentuan layanan &amp; batas pemakaian akun ElevenLabs kamu.
+            ElevenLabs Hub — API key tersimpan aman di server dan dilindungi password login.
+            Selalu patuhi ketentuan layanan &amp; batas pemakaian akun ElevenLabs kamu.
           </footer>
         </main>
       </div>

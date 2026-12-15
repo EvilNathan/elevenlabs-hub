@@ -1,4 +1,18 @@
-import type { Voice, VoiceModel, VoiceSettings } from './types';
+import type { PoolToken, Settings, Voice, VoiceModel, VoiceSettings } from './types';
+
+export function computeCurrentTokenId(tokens: PoolToken[], settings: Settings): string | null {
+  const pool = tokens.filter((t) => t.enabled && t.status !== 'invalid');
+  if (!pool.length) return null;
+  let ordered = pool;
+  if (settings.strategy === 'most_remaining') {
+    ordered = [...pool].sort((a, b) => (b.quota?.remaining ?? Number.MAX_SAFE_INTEGER) - (a.quota?.remaining ?? Number.MAX_SAFE_INTEGER));
+  } else {
+    const idx = pool.findIndex((t) => t.id === settings.activeTokenId);
+    if (idx > 0) ordered = [...pool.slice(idx), ...pool.slice(0, idx)];
+  }
+  const usable = ordered.find((t) => t.status !== 'exhausted' && !(t.cooldownUntil && t.cooldownUntil > Date.now()));
+  return (usable || ordered[0])?.id ?? null;
+}
 
 export const FALLBACK_MODELS: VoiceModel[] = [
   {

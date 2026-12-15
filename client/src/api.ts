@@ -1,5 +1,5 @@
 import type {
-  Attempt, BulkResult, LogEntry, PoolToken, Settings, Voice, VoiceModel, VoiceSettings,
+  ApiToken, Attempt, BulkResult, LogEntry, PoolToken, Settings, Voice, VoiceModel, VoiceSettings,
 } from './types';
 
 /** Sesi habis / belum login -> App menampilkan halaman login lagi. */
@@ -49,6 +49,55 @@ export async function changePassword(currentPassword: string, newPassword: strin
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ currentPassword, newPassword }),
   }));
+}
+
+export interface Bootstrap {
+  tokens: PoolToken[];
+  settings: Settings;
+  logs: LogEntry[];
+  passwordIsDefault: boolean;
+}
+
+export async function getBootstrap(): Promise<Bootstrap> {
+  return jsonOrThrow(await fetch('/api/bootstrap'));
+}
+
+export async function getCatalog(): Promise<{ voices: Voice[]; voicesError: string | null; models: VoiceModel[]; modelsError: string | null }> {
+  return jsonOrThrow(await fetch('/api/catalog'));
+}
+
+// ---------------------------------------------------------------- token sistem /v1
+export async function getApiTokens(): Promise<ApiToken[]> {
+  const data = await jsonOrThrow<{ apiTokens: ApiToken[] }>(await fetch('/api/api-tokens'));
+  return data.apiTokens;
+}
+
+export async function createApiToken(name: string): Promise<ApiToken> {
+  const data = await jsonOrThrow<{ apiToken: ApiToken }>(await fetch('/api/api-tokens', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  }));
+  return data.apiToken;
+}
+
+export async function revokeApiToken(id: string): Promise<ApiToken> {
+  const data = await jsonOrThrow<{ apiToken: ApiToken }>(await fetch(`/api/api-tokens/${id}/revoke`, { method: 'POST' }));
+  return data.apiToken;
+}
+
+export async function activateApiToken(id: string): Promise<ApiToken> {
+  const data = await jsonOrThrow<{ apiToken: ApiToken }>(await fetch(`/api/api-tokens/${id}/activate`, { method: 'POST' }));
+  return data.apiToken;
+}
+
+export async function regenerateApiToken(id: string): Promise<ApiToken> {
+  const data = await jsonOrThrow<{ apiToken: ApiToken }>(await fetch(`/api/api-tokens/${id}/regenerate`, { method: 'POST' }));
+  return data.apiToken;
+}
+
+export async function deleteApiToken(id: string): Promise<void> {
+  await jsonOrThrow(await fetch(`/api/api-tokens/${id}`, { method: 'DELETE' }));
 }
 
 export async function getTokens(): Promise<PoolToken[]> {

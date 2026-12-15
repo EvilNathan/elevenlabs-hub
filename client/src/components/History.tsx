@@ -14,6 +14,7 @@ export default function History({
   const [openId, setOpenId] = useState<string | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [missingAudio, setMissingAudio] = useState(false);
+  const [limit, setLimit] = useState(30);
 
   useEffect(() => {
     return () => { if (audioUrl) URL.revokeObjectURL(audioUrl); };
@@ -67,7 +68,7 @@ export default function History({
         </div>
       ) : (
         <div>
-          {entries.map((e) => {
+          {entries.slice(0, limit).map((e) => {
             const open = openId === e.id;
             const playing = open && audioUrl;
             return (
@@ -114,6 +115,11 @@ export default function History({
               </div>
             );
           })}
+          {entries.length > limit && (
+            <button type="button" className="btn sm block" onClick={() => setLimit((v) => v + 60)}>
+              Tampilkan lebih banyak ({entries.length - limit} riwayat lagi)
+            </button>
+          )}
         </div>
       )}
     </section>

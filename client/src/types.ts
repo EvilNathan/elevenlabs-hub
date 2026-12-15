@@ -31,6 +31,18 @@ export interface Settings {
   activeTokenId: string | null;
 }
 
+export interface ApiToken {
+  id: string;
+  name: string;
+  token: string;
+  masked: string;
+  scopes: string[];
+  createdAt: number;
+  lastUsedAt: number | null;
+  requests: number;
+  revokedAt: number | null;
+}
+
 export interface Attempt {
   tokenId: string;
   masked: string;

@@ -135,10 +135,46 @@ Semua endpoint `/api/*` **wajib login** (cookie sesi), kecuali `POST /api/auth/l
 | `GET /api/voices` · `GET /api/models` | Proxy ElevenLabs (dengan rotasi bila token aktif bermasalah) |
 | `POST /api/tts` | Generate dengan auto-rotate, mengembalikan audio + header `X-Attempts`, `X-Token-Masked` |
 | `GET /api/logs` · `GET /api/health` | Log server & status |
+| `GET /api/bootstrap` · `GET /api/catalog` | Muat awal dashboard & voices+models dalam satu panggilan |
+| `GET/POST /api/api-tokens` (+ `/:id/revoke`, `/:id/activate`, `/:id/regenerate`, `DELETE /:id`) | Kelola token sistem /v1 (sesudah login; nilai bisa dicopy kapan pun) |
+| `ALL /api/elevenlabs/v1/*` · `ALL /api/elevenlabs/v2/*` | Wrap semua API ElevenLabs untuk dashboard (sesi login) |
+
+## Endpoint /v1 sendiri + wrap semua API ElevenLabs
+
+Proyek ini punya endpoint API sendiri dengan **token sistem**:
+
+- Token **Default** dibuat otomatis saat store pertama kali dibuat (deploy baru).
+- Copy / buat baru / revoke / aktifkan lagi / generate ulang / hapus dari halaman
+  **Pengaturan → Token Sistem — Endpoint /v1** sesudah login. Copy bisa kapan pun,
+  tidak hanya saat pertama dibuat.
+- Auth: `Authorization: Bearer <token-sistem>` atau header `x-api-key: <token-sistem>`.
+
+```bash
+curl -X POST https://<domain-kamu>/v1/text-to-speech/<voiceId> \
+  -H "Authorization: Bearer elh_..." \
+  -H "Content-Type: application/json" \
+  -d '{"text":"Halo dunia","model_id":"eleven_multilingual_v2"}' \
+  --output hasil.mp3
+```
+
+Endpoint khusus proyek ini: `POST /v1/text-to-speech/:voiceId`,
+`POST /v1/text-to-speech`, `POST /v1/tts`, `GET /v1/voices`, `GET /v1/models`,
+`GET /v1/user`, `GET /v1/user/subscription`, `GET /v1/pool`, `GET /v1/health`,
+dan `GET /v1` (daftar endpoint).
+
+Selain itu **semua endpoint ElevenLabs di-wrap**: `ALL /v1/<path ElevenLabs>`
+dan `ALL /v2/<path ElevenLabs>` diteruskan apa adanya (method, query, body
+JSON/multipart/binary, respons) ke `api.elevenlabs.io`, dengan `xi-api-key`
+diisi dari token pool dan **auto-rotate** bila token invalid / kredit habis /
+rate-limit. Jadi fitur seperti speech-to-text (`POST /v1/speech-to-text`),
+voice cloning (`POST /v1/voices/add`), history, dubbing, projects,
+sound-generation, dsb. bisa dipakai lewat proyek ini dengan token sistem yang
+sama. Batas: endpoint websocket streaming tidak bisa lewat HTTP function, dan
+di Vercel body request maksimal ±4,5 MB.
 
 ## Keamanan
 
-- API key **hanya tersimpan di server lokal** (`data/tokens.json`, mode file `600`) dan tidak pernah dikirim ke browser (browser hanya menerima versi ter-mask `sk_…abcd`).
+- API key ElevenLabs **hanya tersimpan di server** (lokal `data/tokens.json` mode file `600`; di Vercel Blob privat) dan tidak pernah dikirim ke browser (browser hanya menerima versi ter-mask `sk_…abcd`). Token sistem /v1 adalah pengecualian yang disengaja: nilainya ditampilkan di Pengaturan sesudah login supaya bisa dicopy — perlakukan seperti password, revoke/generate ulang bila bocor.
 - Seluruh dashboard & API dilindungi **password login** (hash scrypt di `data/tokens.json`, sesi cookie httpOnly + SameSite=Lax 7 hari, rate-limit login). Password default awal `123456` — **wajib diganti** dari halaman Pengaturan sebelum dashboard dibuka dari jaringan lain / tunnel.
 - File backup export berisi key lengkap — simpan di tempat aman, jangan di-commit / di-share.
 - `data/tokens.json` sudah masuk `.gitignore`.

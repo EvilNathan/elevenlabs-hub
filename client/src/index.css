@@ -568,3 +568,52 @@ input[type="range"]:disabled { opacity: 0.35; cursor: not-allowed; }
   }
   .spin { animation: spin 0.9s linear infinite !important; }
 }
+
+/* ---------- token sistem /v1 ---------- */
+.api-token-list { display: grid; gap: 10px; }
+.api-token-row {
+  display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+  background: var(--panel-2); border: 1px solid var(--border-soft);
+  border-radius: 16px; padding: 13px 14px;
+}
+.api-token-row.revoked { opacity: 0.55; }
+.api-token-value { font-size: 12.5px; color: var(--text-2); margin-top: 4px; word-break: break-all; }
+.api-token-actions { display: flex; gap: 7px; flex-wrap: wrap; margin-left: auto; }
+.code-block {
+  background: rgba(0, 0, 0, 0.32); border: 1px solid var(--border-soft);
+  border-radius: 16px; padding: 14px;
+}
+.code-block pre {
+  margin: 10px 0; font-size: 12.5px; line-height: 1.6; color: var(--text);
+  overflow-x: auto; white-space: pre;
+}
+
+/* ---------- performa render ---------- */
+/* Baris list panjang tidak di-render/layout sebelum mendekati viewport. */
+.voice-row, .token-row, .history-row, .log-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
+}
+
+/* HP: backdrop blur + background fixed adalah penyebab utama scroll patah.
+   Di layar kecil pakai permukaan solid nyaris opak — tampilan tetap glassy,
+   GPU jauh lebih ringan. */
+@media (max-width: 900px) {
+  body {
+    background-attachment: scroll;
+    background:
+      radial-gradient(560px 340px at 90% -6%, rgba(0, 230, 118, 0.10), transparent 60%),
+      linear-gradient(160deg, var(--bg-2), var(--bg) 55%);
+  }
+  .page-head, .bottom-nav, .login-card, .sidebar {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .page-head { background: rgba(7, 13, 18, 0.94); }
+  .bottom-nav { background: rgba(10, 18, 25, 0.96); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45); }
+  .card, .login-card { box-shadow: 0 8px 24px rgba(0, 0, 0, 0.30); }
+  :root { --panel: rgba(22, 34, 46, 0.92); }
+}
+
+.page-stack > *, .card, .code-block { min-width: 0; }
+.code-block pre { max-width: 100%; }

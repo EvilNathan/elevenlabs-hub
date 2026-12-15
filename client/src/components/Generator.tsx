@@ -90,6 +90,7 @@ export default function Generator({
   // teks & pilihan
   const [text, setText] = useState('Halo, selamat datang di ElevenLabs Hub. Dashboard ini bisa membacakan teks apapun dengan suara AI yang natural. Kalau kredit satu token habis di tengah jalan, sistem akan otomatis pindah ke token berikutnya. Coba ganti model, bahasa, dan tuning-nya, lalu tekan Generate.');
   const [voiceSearch, setVoiceSearch] = useState('');
+  const [voiceLimit, setVoiceLimit] = useState(60);
   const [voices, setVoices] = useState<Voice[]>(DEMO_VOICES);
   const [voicesSource, setVoicesSource] = useState<'api' | 'demo'>('demo');
   const [voicesLoading, setVoicesLoading] = useState(false);
@@ -169,20 +170,22 @@ export default function Generator({
   async function loadVoicesAndModels() {
     setVoicesLoading(true);
     try {
-      const [v, m] = await Promise.allSettled([api.getVoices(), api.getModels()]);
-      if (v.status === 'fulfilled' && v.value.length) {
-        setVoices(v.value);
+      const catalog = await api.getCatalog();
+      if (catalog.voices.length) {
+        setVoices(catalog.voices);
         setVoicesSource('api');
-        if (!v.value.some((x) => x.voice_id === selectedVoiceId)) setSelectedVoiceId(v.value[0].voice_id);
-        pushLog('success', `${v.value.length} suara dimuat dari ElevenLabs`);
+        if (!catalog.voices.some((x) => x.voice_id === selectedVoiceId)) setSelectedVoiceId(catalog.voices[0].voice_id);
+        pushLog('success', `${catalog.voices.length} suara dimuat dari ElevenLabs`);
       } else {
         setVoices(DEMO_VOICES);
         setVoicesSource('demo');
-        if (v.status === 'rejected') pushLog('warn', 'Gagal memuat daftar suara: ' + (v.reason instanceof Error ? v.reason.message : ''));
+        if (catalog.voicesError) pushLog('warn', 'Gagal memuat daftar suara: ' + catalog.voicesError);
       }
-      if (m.status === 'fulfilled' && m.value.length) {
-        setModels(m.value);
-      }
+      if (catalog.models.length) setModels(catalog.models);
+    } catch (e) {
+      setVoices(DEMO_VOICES);
+      setVoicesSource('demo');
+      pushLog('warn', 'Gagal memuat katalog suara: ' + (e instanceof Error ? e.message : ''));
     } finally {
       setVoicesLoading(false);
     }
@@ -423,11 +426,11 @@ export default function Generator({
         </div>
         <div className="voice-search-wrap">
           <Search size={16} />
-          <input className="inp" placeholder="Cari suara… (nama / bahasa / aksen), misal: female indonesian" value={voiceSearch} onChange={(e) => setVoiceSearch(e.target.value)} />
+          <input className="inp" placeholder="Cari suara… (nama / bahasa / aksen), misal: female indonesian" value={voiceSearch} onChange={(e) => { setVoiceSearch(e.target.value); setVoiceLimit(60); }} />
         </div>
         <div className="voice-list" role="listbox" aria-label="Daftar suara">
           {filteredVoices.length === 0 && <div className="empty-state small">Tidak ada suara cocok dengan pencarian.</div>}
-          {filteredVoices.map((v) => {
+          {filteredVoices.slice(0, voiceLimit).map((v) => {
             const labels = v.labels || {};
             const meta = [labels.language, labels.accent, labels.gender, labels.age, labels.use_case].filter(Boolean).join(' · ');
             return (
@@ -444,6 +447,11 @@ export default function Generator({
               </div>
             );
           })}
+          {filteredVoices.length > voiceLimit && (
+            <button type="button" className="btn sm block" onClick={() => setVoiceLimit((v) => v + 120)}>
+              Tampilkan lebih banyak ({filteredVoices.length - voiceLimit} suara lagi)
+            </button>
+          )}
         </div>
         {selectedVoice && (
           <div className="text-meta">
