@@ -5,6 +5,8 @@ dist/
 data/tokens.json
 data/tokens.json.tmp
 .env
+.vercel
 .DS_Store
 
 *.tsbuildinfo
+.env*

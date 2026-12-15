@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
+import { get as blobGet, put as blobPut } from '@vercel/blob';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
@@ -13,26 +14,86 @@ const CLIENT_DIST = path.join(ROOT, 'client', 'dist');
 const BASE_URL = (process.env.ELEVENLABS_BASE_URL || 'https://api.elevenlabs.io').replace(/\/$/, '');
 const PORT = process.env.PORT || 3001;
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+// Di Vercel filesystem serverless tidak persisten, jadi store (token pool,
+// auth, sesi, log) disimpan sebagai satu JSON di Vercel Blob privat.
+// Lokal tetap file data/tokens.json seperti semula.
+const USE_BLOB = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+const BLOB_PATH = 'elevenlabs-hub/store.json';
+
+if (!USE_BLOB) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 // ---------------------------------------------------------------- store
-let store = { tokens: [], settings: { strategy: 'sequential', activeTokenId: null }, auth: null };
-try {
-  if (fs.existsSync(DATA_FILE)) {
-    const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-    if (Array.isArray(parsed.tokens)) store.tokens = parsed.tokens;
-    if (parsed.settings) store.settings = { ...store.settings, ...parsed.settings };
-    if (parsed.auth && typeof parsed.auth.passwordHash === 'string') store.auth = parsed.auth;
-  }
-} catch (e) {
-  console.error('Gagal membaca data/tokens.json:', e.message);
+function emptyStore() {
+  return {
+    tokens: [],
+    settings: { strategy: 'sequential', activeTokenId: null },
+    auth: null,
+    sessions: {}, // sha256(token) -> { createdAt, expiresAt }
+    loginAttempts: {}, // ip -> { fails, lockedUntil }
+    logs: [],
+  };
 }
 
+function normalizeStore(parsed) {
+  const s = emptyStore();
+  if (parsed && typeof parsed === 'object') {
+    if (Array.isArray(parsed.tokens)) s.tokens = parsed.tokens;
+    if (parsed.settings) s.settings = { ...s.settings, ...parsed.settings };
+    if (parsed.auth && typeof parsed.auth.passwordHash === 'string') s.auth = parsed.auth;
+    if (parsed.sessions && typeof parsed.sessions === 'object') s.sessions = parsed.sessions;
+    if (parsed.loginAttempts && typeof parsed.loginAttempts === 'object') s.loginAttempts = parsed.loginAttempts;
+    if (Array.isArray(parsed.logs)) s.logs = parsed.logs.slice(0, 150);
+  }
+  return s;
+}
+
+let store = emptyStore();
+if (!USE_BLOB) {
+  try {
+    if (fs.existsSync(DATA_FILE)) store = normalizeStore(JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')));
+  } catch (e) {
+    console.error('Gagal membaca data/tokens.json:', e.message);
+  }
+}
+
+let saveChain = Promise.resolve();
 function save() {
-  const tmp = DATA_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, DATA_FILE);
-  try { fs.chmodSync(DATA_FILE, 0o600); } catch { /* filesystem tanpa chmod — abaikan */ }
+  if (!USE_BLOB) {
+    const tmp = DATA_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, DATA_FILE);
+    try { fs.chmodSync(DATA_FILE, 0o600); } catch { /* filesystem tanpa chmod — abaikan */ }
+    return Promise.resolve();
+  }
+  // Antrekan penulisan Blob supaya tidak saling menimpa di instance yang sama.
+  // Pemanggil mutasi meng-await save() agar data benar-benar tersimpan sebelum
+  // respons dikirim (fungsi serverless bisa dibekukan sesudah respons).
+  const snapshot = JSON.stringify(store);
+  const p = saveChain.then(() => blobPut(BLOB_PATH, snapshot, {
+    access: 'private',
+    addRandomSuffix: false,
+    allowOverwrite: true,
+    contentType: 'application/json',
+    cacheControlMaxAge: 60,
+  }));
+  saveChain = p.catch(() => { /* rantai tetap jalan; error diteruskan ke pemanggil */ });
+  return p;
+}
+
+let storeLoaded = false;
+async function ensureStoreFresh(reqPath) {
+  if (!USE_BLOB) return;
+  await saveChain; // jangan timpa mutasi lokal yang belum tersimpan
+  // Generate TTS bisa lama; jangan ganti objek store di tengah jalan.
+  if (storeLoaded && reqPath === '/tts') return;
+  const result = await blobGet(BLOB_PATH, { access: 'private', useCache: false });
+  if (result && result.statusCode === 200 && result.stream) {
+    store = normalizeStore(JSON.parse(await new Response(result.stream).text()));
+  } else if (!storeLoaded) {
+    store = emptyStore();
+  }
+  storeLoaded = true;
+  if (ensureAuth()) await save();
 }
 
 const uid = () => crypto.randomUUID().slice(0, 8) + Date.now().toString(36);
@@ -44,8 +105,6 @@ const uid = () => crypto.randomUUID().slice(0, 8) + Date.now().toString(36);
 const DEFAULT_PASSWORD = process.env.HUB_DEFAULT_PASSWORD || '123456';
 const SESSION_COOKIE = 'elhub_session';
 const SESSION_MAX_AGE_S = 7 * 24 * 60 * 60; // 7 hari
-const sessions = new Map(); // sha256(token) -> { createdAt, expiresAt }
-const loginAttempts = new Map(); // ip -> { fails, lockedUntil }
 
 function hashPassword(password) {
   const salt = crypto.randomBytes(16);
@@ -65,11 +124,15 @@ function verifyPassword(password, stored) {
   }
 }
 
-if (!store.auth) {
+// Mengembalikan true bila auth baru dibuat (pemanggil perlu save()).
+function ensureAuth() {
+  if (store.auth) return false;
   store.auth = { passwordHash: hashPassword(DEFAULT_PASSWORD), passwordIsDefault: true, changedAt: null };
-  save();
   console.log('  Auth: password login default dibuat (ganti dari halaman Pengaturan).');
+  return true;
 }
+
+if (!USE_BLOB && ensureAuth()) save();
 
 function parseCookies(req) {
   const out = {};
@@ -85,10 +148,10 @@ const sessionKey = (token) => crypto.createHash('sha256').update(token).digest('
 function getSession(req) {
   const token = parseCookies(req)[SESSION_COOKIE];
   if (!token) return null;
-  const session = sessions.get(sessionKey(token));
+  const session = store.sessions[sessionKey(token)];
   if (!session) return null;
   if (session.expiresAt <= Date.now()) {
-    sessions.delete(sessionKey(token));
+    delete store.sessions[sessionKey(token)];
     return null;
   }
   return session;
@@ -100,23 +163,22 @@ function isHttps(req) {
 
 function createSession(req, res) {
   const token = crypto.randomBytes(32).toString('hex');
-  sessions.set(sessionKey(token), { createdAt: Date.now(), expiresAt: Date.now() + SESSION_MAX_AGE_S * 1000 });
+  store.sessions[sessionKey(token)] = { createdAt: Date.now(), expiresAt: Date.now() + SESSION_MAX_AGE_S * 1000 };
   res.setHeader('Set-Cookie',
     `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_MAX_AGE_S}${isHttps(req) ? '; Secure' : ''}`);
 }
 
 function clearSession(req, res) {
   const token = parseCookies(req)[SESSION_COOKIE];
-  if (token) sessions.delete(sessionKey(token));
+  if (token) delete store.sessions[sessionKey(token)];
   res.setHeader('Set-Cookie',
     `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isHttps(req) ? '; Secure' : ''}`);
 }
 
-// ---------------------------------------------------------------- logs (in-memory)
-const logs = [];
+// ---------------------------------------------------------------- logs
 function addLog(level, msg) {
-  logs.unshift({ id: uid(), ts: Date.now(), level, msg });
-  if (logs.length > 150) logs.length = 150;
+  store.logs.unshift({ id: uid(), ts: Date.now(), level, msg });
+  if (store.logs.length > 150) store.logs.length = 150;
 }
 
 // ---------------------------------------------------------------- helpers
@@ -275,21 +337,19 @@ function detailOf(body) {
 
 // ---------------------------------------------------------------- app
 const app = express();
-app.set('trust proxy', 'loopback');
+app.set('trust proxy', process.env.VERCEL ? true : 'loopback');
 // Dashboard ini same-origin (Vite proxy / build statis). CORS hanya untuk
 // origin lokal saat development — bukan terbuka untuk semua situs.
-app.use(cors({
-  credentials: true,
-  origin(origin, callback) {
-    if (!origin) return callback(null, true);
+app.use(cors((req, callback) => {
+  const origin = req.headers.origin;
+  let ok = !origin;
+  if (origin) {
     try {
-      const { hostname } = new URL(origin);
-      const local = ['localhost', '127.0.0.1', '::1'].includes(hostname);
-      return callback(null, local);
-    } catch {
-      return callback(null, false);
-    }
-  },
+      const u = new URL(origin);
+      ok = ['localhost', '127.0.0.1', '::1'].includes(u.hostname) || u.host === req.headers.host;
+    } catch { ok = false; }
+  }
+  callback(null, { credentials: true, origin: ok });
 }));
 app.use(express.json({ limit: '5mb' }));
 app.use((_req, res, next) => {
@@ -302,8 +362,14 @@ app.use((_req, res, next) => {
 // Semua /api wajib login, kecuali login/me/health (health tanpa sesi hanya
 // menjawab ok, tanpa membocorkan jumlah token).
 const PUBLIC_API = new Set(['POST /auth/login', 'GET /auth/me', 'GET /health']);
-app.use('/api', (req, res, next) => {
+app.use('/api', async (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
+  try {
+    await ensureStoreFresh(req.path);
+  } catch (e) {
+    console.error('Gagal memuat store:', e);
+    return res.status(503).json({ error: 'Penyimpanan server sedang tidak bisa diakses. Coba lagi sebentar.', message: 'Penyimpanan tidak bisa diakses.' });
+  }
   if (PUBLIC_API.has(`${req.method} ${req.path}`)) return next();
   if (getSession(req)) return next();
   return res.status(401).json({ error: 'Belum login. Masuk dulu untuk memakai dashboard.', message: 'Belum login.', code: 'unauthorized' });
@@ -317,7 +383,7 @@ app.get('/api/auth/me', (req, res) => {
 
 app.post('/api/auth/login', async (req, res) => {
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
-  const attempt = loginAttempts.get(ip) || { fails: 0, lockedUntil: 0 };
+  const attempt = store.loginAttempts[ip] || { fails: 0, lockedUntil: 0 };
   if (attempt.lockedUntil > Date.now()) {
     const detik = Math.ceil((attempt.lockedUntil - Date.now()) / 1000);
     return res.status(429).json({ error: `Terlalu banyak percobaan gagal. Coba lagi dalam ${detik} detik.`, message: 'Terlalu banyak percobaan gagal.' });
@@ -330,22 +396,25 @@ app.post('/api/auth/login', async (req, res) => {
       attempt.fails = 0;
       addLog('warn', 'Login gagal 5x berturut-turut — dikunci 60 detik');
     }
-    loginAttempts.set(ip, attempt);
+    store.loginAttempts[ip] = attempt;
+    await save().catch(() => { /* pencatatan gagal login tidak boleh memblokir respons */ });
     await new Promise((r) => setTimeout(r, 400)); // perlambat brute-force
     return res.status(401).json({ error: 'Password salah.', message: 'Password salah.' });
   }
-  loginAttempts.delete(ip);
+  delete store.loginAttempts[ip];
   createSession(req, res);
   addLog('info', 'Login dashboard berhasil');
+  await save();
   res.json({ ok: true, passwordIsDefault: Boolean(store.auth.passwordIsDefault) });
 });
 
-app.post('/api/auth/logout', (req, res) => {
+app.post('/api/auth/logout', async (req, res) => {
   clearSession(req, res);
+  await save().catch(() => { /* cookie sudah dibersihkan di sisi browser */ });
   res.json({ ok: true });
 });
 
-app.post('/api/auth/change-password', (req, res) => {
+app.post('/api/auth/change-password', async (req, res) => {
   const currentPassword = String(req.body?.currentPassword ?? '');
   const newPassword = String(req.body?.newPassword ?? '');
   if (!verifyPassword(currentPassword, store.auth.passwordHash)) {
@@ -362,10 +431,10 @@ app.post('/api/auth/change-password', (req, res) => {
     passwordIsDefault: newPassword === DEFAULT_PASSWORD,
     changedAt: Date.now(),
   };
-  save();
-  sessions.clear(); // semua sesi lama gugur, sesi ini dibuat ulang
+  store.sessions = {}; // semua sesi lama gugur, sesi ini dibuat ulang
   createSession(req, res);
   addLog('warn', 'Password login dashboard diganti dari Pengaturan');
+  await save();
   res.json({ ok: true, passwordIsDefault: store.auth.passwordIsDefault });
 });
 
@@ -374,16 +443,16 @@ app.get('/api/health', (req, res) => {
   res.json({ ok: true, tokens: store.tokens.length, baseUrl: BASE_URL });
 });
 
-app.get('/api/logs', (_req, res) => res.json({ logs }));
+app.get('/api/logs', (_req, res) => res.json({ logs: store.logs }));
 
 app.get('/api/settings', (_req, res) => res.json({ settings: store.settings }));
 
-app.put('/api/settings', (req, res) => {
+app.put('/api/settings', async (req, res) => {
   const { strategy, activeTokenId } = req.body || {};
   if (strategy && ['sequential', 'round_robin', 'most_remaining'].includes(strategy)) store.settings.strategy = strategy;
   if (activeTokenId !== undefined) store.settings.activeTokenId = activeTokenId;
-  save();
   addLog('info', `Strategi rotasi diubah ke "${store.settings.strategy}"`);
+  await save();
   res.json({ settings: store.settings });
 });
 
@@ -423,9 +492,9 @@ app.post('/api/tokens/bulk', async (req, res) => {
     if (!store.settings.activeTokenId && t.status === 'active') store.settings.activeTokenId = t.id;
     results.push({ id: t.id, masked: maskKey(key), status: t.status, ok: r.ok, reason: r.reason || null });
   }
-  save();
   const invalid = results.filter((r) => r.status === 'invalid').length;
   addLog('info', `Bulk add: ${results.length} token baru (${results.length - invalid} valid, ${invalid} invalid), ${duplicates} duplikat dilewati`);
+  await save();
   res.json({
     added: results.length,
     valid: results.length - invalid,
@@ -444,39 +513,39 @@ app.post('/api/tokens', async (req, res) => {
   const r = await refreshQuota(t);
   store.tokens.push(t);
   if (!store.settings.activeTokenId && t.status === 'active') store.settings.activeTokenId = t.id;
-  save();
   addLog(r.ok ? 'success' : 'warn', `Token ${maskKey(key)} ditambahkan (${t.status})`);
+  await save();
   res.json({ token: publicToken(t) });
 });
 
-app.patch('/api/tokens/:id', (req, res) => {
+app.patch('/api/tokens/:id', async (req, res) => {
   const t = store.tokens.find((x) => x.id === req.params.id);
   if (!t) return res.status(404).json({ error: 'Token tidak ditemukan.', message: 'Token tidak ditemukan.' });
   if (typeof req.body?.enabled === 'boolean') t.enabled = req.body.enabled;
   if (typeof req.body?.label === 'string') t.label = req.body.label.trim();
   if (req.body?.reactivate === true && t.status !== 'active') { t.status = 'unknown'; t.cooldownUntil = null; }
-  save();
+  await save();
   res.json({ token: publicToken(t) });
 });
 
-app.delete('/api/tokens/:id', (req, res) => {
+app.delete('/api/tokens/:id', async (req, res) => {
   const i = store.tokens.findIndex((x) => x.id === req.params.id);
   if (i < 0) return res.status(404).json({ error: 'Token tidak ditemukan.', message: 'Token tidak ditemukan.' });
   const [removed] = store.tokens.splice(i, 1);
   if (store.settings.activeTokenId === removed.id) store.settings.activeTokenId = store.tokens.find((t) => t.enabled !== false)?.id || null;
-  save();
   addLog('warn', `Token ${maskKey(removed.key)} dihapus dari pool`);
+  await save();
   res.json({ ok: true });
 });
 
-app.post('/api/tokens/reorder', (req, res) => {
+app.post('/api/tokens/reorder', async (req, res) => {
   const ids = req.body?.ids;
   if (!Array.isArray(ids)) return res.status(400).json({ error: 'Format urutan tidak valid.', message: 'Format urutan tidak valid.' });
   const byId = new Map(store.tokens.map((t) => [t.id, t]));
   const reordered = ids.map((id) => byId.get(id)).filter(Boolean);
   for (const t of store.tokens) if (!reordered.includes(t)) reordered.push(t);
   store.tokens = reordered;
-  save();
+  await save();
   res.json({ tokens: store.tokens.map(publicToken) });
 });
 
@@ -486,8 +555,8 @@ app.post('/api/tokens/:id/test', async (req, res) => {
   // token yang terkunci exhausted/invalid boleh dites ulang secara manual
   t.cooldownUntil = null;
   const r = await refreshQuota(t);
-  save();
   addLog(r.ok ? 'success' : 'warn', `Test token ${maskKey(t.key)}: ${t.status}${t.quota ? ` (sisa ${t.quota.remaining.toLocaleString('id-ID')} char)` : ''}`);
+  await save();
   res.json({ token: publicToken(t), ok: r.ok });
 });
 
@@ -496,8 +565,8 @@ app.post('/api/tokens/refresh-all', async (_req, res) => {
     t.cooldownUntil = null;
     await refreshQuota(t);
   }
-  save();
   addLog('info', `Refresh kuota ${store.tokens.length} token selesai`);
+  await save();
   res.json({ tokens: store.tokens.map(publicToken) });
 });
 
@@ -531,7 +600,7 @@ async function fetchWithRotation(pathname, acceptJson = true) {
     addLog('warn', `Token ${maskKey(t.key)} gagal ${res.status} (${c.type}) → ${c.rotatable ? 'coba token berikutnya' : 'berhenti'}`);
     if (!c.rotatable) break;
   }
-  save();
+  await save().catch(() => { /* status token tetap tercatat di memori instance ini */ });
   const last = attempts[attempts.length - 1];
   const err = new Error(last ? `Semua token gagal. Terakhir: ${last.message || 'HTTP ' + last.status}` : 'Semua token gagal.');
   err.status = last?.status === 401 ? 401 : 502;
@@ -595,6 +664,7 @@ app.post('/api/tts', async (req, res) => {
 
   if (!candidates.length && !attempts.some((a) => a.type === 'saldo_kurang')) {
     addLog('error', 'Generate gagal: tidak ada token yang bisa dipakai');
+    await save().catch(() => {});
     return res.status(402).json({
       error: 'Semua token di pool tidak bisa dipakai (habis / tidak aktif / cooldown). Tambah token baru atau refresh kuota.',
       message: 'Semua token habis atau tidak aktif.',
@@ -661,10 +731,9 @@ app.post('/api/tts', async (req, res) => {
       } else if (store.settings.strategy === 'sequential') {
         store.settings.activeTokenId = t.id;
       }
-      save();
-
       const rotated = attempts.length > 0;
       addLog('success', `TTS sukses via token ${maskKey(t.key)} — ${textLen} char, model ${payload.model_id}${payload.language_code ? `, bahasa ${payload.language_code}` : ''}${rotated ? ' (setelah rotasi)' : ''}`);
+      await save().catch(() => { /* audio sudah jadi; jangan gagalkan respons gara-gara statistik */ });
       res.setHeader('Content-Type', upstream.headers.get('content-type') || 'audio/mpeg');
       res.setHeader('X-Token-Id', t.id);
       res.setHeader('X-Token-Masked', encodeURIComponent(maskKey(t.key)));
@@ -682,9 +751,8 @@ app.post('/api/tts', async (req, res) => {
     if (c.type === 'invalid') t.status = 'invalid';
     else if (c.type === 'exhausted') { t.status = 'exhausted'; if (t.quota) t.quota.remaining = 0; }
     else if (c.type === 'rate_limited') { t.status = 'rate_limited'; t.cooldownUntil = Date.now() + 60_000; }
-    save();
-
     addLog('warn', `Token ${maskKey(t.key)} gagal HTTP ${upstream.status} (${c.type}): ${detail.slice(0, 140)}${c.rotatable ? ' → ganti token' : ''}`);
+    await save().catch(() => {});
 
     if (!c.rotatable) {
       return res.status(upstream.status).json({
@@ -703,6 +771,7 @@ app.post('/api/tts', async (req, res) => {
     ? 'Kredit semua token di pool sudah habis untuk teks ini. Tambahkan token baru (bulk add) atau perkecil teks (mode batch akan otomatis membagi).'
     : 'Semua token gagal dipakai. Coba refresh kuota token, atau cek koneksi & API key.';
   addLog('error', `Generate gagal total setelah ${attempts.length} percobaan: ${msg}`);
+  await save().catch(() => {});
   return res.status(status).json({ error: msg, message: msg, attempts });
 });
 
@@ -736,7 +805,11 @@ app.use((err, _req, res, next) => {
   res.status(500).json({ error: 'Terjadi kesalahan internal server.', message: err?.message || 'Internal server error' });
 });
 
-app.listen(PORT, () => {
-  console.log(`\n  🎙️  ElevenLabs Hub server  →  http://localhost:${PORT}`);
-  console.log(`  Token di pool: ${store.tokens.length} | Strategi: ${store.settings.strategy}\n`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`\n  🎙️  ElevenLabs Hub server  →  http://localhost:${PORT}`);
+    console.log(`  Token di pool: ${store.tokens.length} | Strategi: ${store.settings.strategy}\n`);
+  });
+}
+
+export default app;

@@ -33,6 +33,24 @@ npm run build           # build frontend ke client/dist
 npm start               # backend menyajikan frontend di http://localhost:3001
 ```
 
+### Deploy ke Vercel
+
+Sudah terkonfigurasi lewat `vercel.json` + `api/index.js` (Express yang sama
+berjalan sebagai serverless function, region `sin1`, frontend statis dari
+`client/dist`). Karena filesystem serverless tidak persisten, store (token
+pool, password login, sesi, log) otomatis disimpan sebagai satu JSON di
+**Vercel Blob privat** (`elevenlabs-hub/store.json`) bila env
+`BLOB_READ_WRITE_TOKEN` ada — lokal tetap memakai `data/tokens.json`.
+
+```bash
+vercel link --project elevenlabs-hub --scope <scope-kamu>
+vercel blob create-store elevenlabs-hub-store --access private --region sin1 --yes
+vercel deploy --prod --yes
+```
+
+Login pertama tetap password default **`123456`** — langsung ganti dari
+halaman Pengaturan, apalagi karena URL Vercel bisa diakses publik.
+
 ## Strategi rotasi token
 
 Diatur di panel Token Pool, tersimpan di server:
