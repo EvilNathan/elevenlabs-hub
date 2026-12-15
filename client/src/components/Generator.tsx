@@ -171,11 +171,17 @@ export default function Generator({
     setVoicesLoading(true);
     try {
       const catalog = await api.getCatalog();
-      if (catalog.voices.length) {
-        setVoices(catalog.voices);
+      const accountIds = new Set(catalog.voices.map((v) => v.voice_id));
+      const mergedVoices = [
+        ...catalog.voices,
+        ...(catalog.libraryVoices || []).filter((v) => !accountIds.has(v.voice_id)),
+      ];
+      if (mergedVoices.length) {
+        setVoices(mergedVoices);
         setVoicesSource('api');
-        if (!catalog.voices.some((x) => x.voice_id === selectedVoiceId)) setSelectedVoiceId(catalog.voices[0].voice_id);
-        pushLog('success', `${catalog.voices.length} suara dimuat dari ElevenLabs`);
+        if (!mergedVoices.some((x) => x.voice_id === selectedVoiceId)) setSelectedVoiceId(mergedVoices[0].voice_id);
+        pushLog('success', `${catalog.voices.length} suara akun + ${(catalog.libraryVoices || []).length} suara library Indonesia dimuat`);
+        if (catalog.libraryError) pushLog('warn', 'Voice Library Indonesia gagal dimuat: ' + catalog.libraryError);
       } else {
         setVoices(DEMO_VOICES);
         setVoicesSource('demo');
@@ -418,7 +424,7 @@ export default function Generator({
         <div className="flex-row" style={{ marginBottom: 7 }}>
           <span className="field-label" style={{ margin: 0 }}>Suara (voice)</span>
           <span className={`chip ${voicesSource === 'api' ? 'ok' : 'warn'}`} style={{ fontSize: 11 }}>
-            {voicesSource === 'api' ? `${voices.length} suara dari akun kamu` : 'suara demo publik — tambah token untuk semua suara'}
+            {voicesSource === 'api' ? `${voices.length} suara akun + library Indonesia` : 'suara demo publik — tambah token untuk semua suara'}
           </span>
           <button type="button" className="btn sm" style={{ marginLeft: 'auto' }} onClick={loadVoicesAndModels} disabled={voicesLoading}>
             {voicesLoading ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />} Muat ulang suara
@@ -426,7 +432,7 @@ export default function Generator({
         </div>
         <div className="voice-search-wrap">
           <Search size={16} />
-          <input className="inp" placeholder="Cari suara… (nama / bahasa / aksen), misal: female indonesian" value={voiceSearch} onChange={(e) => { setVoiceSearch(e.target.value); setVoiceLimit(60); }} />
+          <input className="inp" placeholder="Cari suara… (nama / bahasa / aksen), misal: indonesia, javanese, female" value={voiceSearch} onChange={(e) => { setVoiceSearch(e.target.value); setVoiceLimit(60); }} />
         </div>
         <div className="voice-list" role="listbox" aria-label="Daftar suara">
           {filteredVoices.length === 0 && <div className="empty-state small">Tidak ada suara cocok dengan pencarian.</div>}

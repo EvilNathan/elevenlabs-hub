@@ -62,7 +62,7 @@ export async function getBootstrap(): Promise<Bootstrap> {
   return jsonOrThrow(await fetch('/api/bootstrap'));
 }
 
-export async function getCatalog(): Promise<{ voices: Voice[]; voicesError: string | null; models: VoiceModel[]; modelsError: string | null }> {
+export async function getCatalog(): Promise<{ voices: Voice[]; voicesError: string | null; libraryVoices: Voice[]; libraryHasMore: boolean; libraryError: string | null; models: VoiceModel[]; modelsError: string | null }> {
   return jsonOrThrow(await fetch('/api/catalog'));
 }
 

@@ -402,9 +402,25 @@ function pickCandidates(textLen) {
 
 function classifyError(status, detailText) {
   const d = (detailText || '').toLowerCase();
-  if (status === 401 || d.includes('invalid_api_key') || d.includes('unauthorized')) return { type: 'invalid', rotatable: true };
-  if (status === 402 || d.includes('quota_exceeded') || d.includes('exceeded your character') || d.includes('character limit') || d.includes('insufficient_credit')) return { type: 'exhausted', rotatable: true };
+  // 401/403 karena izin endpoint bukan berarti API key invalid.
+  if (
+    d.includes('missing permission') || d.includes('permission') ||
+    d.includes('not authorized') || d.includes('access denied') || d.includes('forbidden')
+  ) return { type: 'forbidden', rotatable: true };
+  if (d.includes('invalid_api_key') || d.includes('invalid api key') || d.includes('api key is invalid') || status === 401) {
+    return { type: 'invalid', rotatable: true };
+  }
   if (d.includes('max_characters_per_request') || d.includes('max request characters')) return { type: 'too_long', rotatable: true };
+  // Hanya 402 yang benar-benar soal kuota yang boleh menandai token habis.
+  // 402 lain (mis. free user memakai library voice) adalah batas plan:
+  // token lain yang berbayar mungkin bisa, jadi rotasi tanpa menandai habis.
+  if (
+    d.includes('quota_exceeded') || d.includes('quota exceeded') ||
+    d.includes('exceeded your character') || d.includes('character limit') ||
+    d.includes('insufficient_credit') || d.includes('insufficient credit') ||
+    d.includes('credits exhausted') || d.includes('out of credits') || d.includes('not enough credits')
+  ) return { type: 'exhausted', rotatable: true };
+  if (status === 402) return { type: 'plan_required', rotatable: true };
   if (status === 429 || d.includes('too_many_requests') || d.includes('rate_limit')) return { type: 'rate_limited', rotatable: true };
   if (status === 403) return { type: 'forbidden', rotatable: true };
   if (status >= 500) return { type: 'server_error', rotatable: true };
@@ -778,7 +794,7 @@ async function fetchWithRotation(pathname, acceptJson = true) {
   await save().catch(() => { /* status token tetap tercatat di memori instance ini */ });
   const last = attempts[attempts.length - 1];
   const err = new Error(last ? `Semua token gagal. Terakhir: ${last.message || 'HTTP ' + last.status}` : 'Semua token gagal.');
-  err.status = last?.status === 401 ? 401 : 502;
+  err.status = [401, 402, 403, 429].includes(last?.status) ? last.status : 502;
   err.attempts = attempts;
   throw err;
 }
@@ -791,6 +807,35 @@ async function getVoicesData() {
   const voices = body.voices || [];
   cache.set('voices', { data: voices, expires: Date.now() + 60_000, from: maskKey(token.key) });
   return { voices, cached: false, fromToken: maskKey(token.key) };
+}
+
+function normalizeSharedVoice(v) {
+  return {
+    voice_id: v.voice_id,
+    name: v.name,
+    category: 'library',
+    preview_url: v.preview_url || null,
+    labels: {
+      language: v.language || '',
+      accent: v.accent || '',
+      gender: v.gender || '',
+      age: v.age || '',
+      use_case: v.use_case || '',
+      descriptive: v.descriptive || '',
+    },
+    public_owner_id: v.public_owner_id || null,
+    free_users_allowed: v.free_users_allowed,
+  };
+}
+
+async function getLibraryVoicesData() {
+  const hit = cache.get('library-voices-id');
+  if (hit && hit.expires > Date.now()) return { voices: hit.data, cached: true, hasMore: hit.hasMore };
+  const { res: upstreamRes } = await fetchWithRotation('/v1/shared-voices?page_size=100&language=id');
+  const body = await upstreamRes.json().catch(() => ({}));
+  const voices = (body.voices || []).map(normalizeSharedVoice);
+  cache.set('library-voices-id', { data: voices, expires: Date.now() + 300_000, hasMore: Boolean(body.has_more) });
+  return { voices, cached: false, hasMore: Boolean(body.has_more) };
 }
 
 app.get('/api/voices', async (_req, res) => {
@@ -823,10 +868,13 @@ app.get('/api/models', async (_req, res) => {
 
 // Voices + models dalam satu panggilan (muat awal halaman Generate).
 app.get('/api/catalog', async (_req, res) => {
-  const [v, m] = await Promise.allSettled([getVoicesData(), getModelsData()]);
+  const [v, m, lib] = await Promise.allSettled([getVoicesData(), getModelsData(), getLibraryVoicesData()]);
   res.json({
     voices: v.status === 'fulfilled' ? v.value.voices : [],
     voicesError: v.status === 'rejected' ? (v.reason?.message || 'Gagal memuat suara') : null,
+    libraryVoices: lib.status === 'fulfilled' ? lib.value.voices : [],
+    libraryHasMore: lib.status === 'fulfilled' ? lib.value.hasMore : false,
+    libraryError: lib.status === 'rejected' ? (lib.reason?.message || 'Gagal memuat Voice Library') : null,
     models: m.status === 'fulfilled' ? m.value.models : [],
     modelsError: m.status === 'rejected' ? (m.reason?.message || 'Gagal memuat model') : null,
   });
@@ -837,7 +885,7 @@ function poolSummary() {
   const enabled = store.tokens.filter((t) => t.enabled !== false);
   const remaining = enabled.reduce((sum, t) => sum + (t.quota?.remaining ?? 0), 0);
   const used = enabled.reduce((sum, t) => sum + (t.quota?.used ?? 0), 0);
-  const limit = enabled.reduce((sum, t) => sum + (t.quota?.limit ?? 0), 0);
+  const limit = enabled.reduce((sum, t) => sum + (t.quota?.total ?? t.quota?.limit ?? 0), 0);
   return {
     tokens: store.tokens.length,
     activeTokens: enabled.filter((t) => t.status === 'active').length,
@@ -1036,11 +1084,14 @@ async function handleTts(req, res) {
   }
 
   const usableAttempts = attempts.filter((a) => a.status !== 0);
-  const lastType = usableAttempts[usableAttempts.length - 1]?.type;
-  const status = lastType === 'exhausted' ? 402 : 502;
+  const lastAttempt = usableAttempts[usableAttempts.length - 1];
+  const lastType = lastAttempt?.type;
+  const status = lastType === 'exhausted' || lastType === 'plan_required'
+    ? 402
+    : lastType === 'forbidden' ? 403 : lastType === 'invalid' ? 401 : 502;
   const msg = lastType === 'exhausted'
     ? 'Kredit semua token di pool sudah habis untuk teks ini. Tambahkan token baru (bulk add) atau perkecil teks (mode batch akan otomatis membagi).'
-    : 'Semua token gagal dipakai. Coba refresh kuota token, atau cek koneksi & API key.';
+    : lastAttempt?.message || 'Semua token gagal dipakai. Coba refresh kuota token, atau cek koneksi & API key.';
   addLog('error', `Generate gagal total setelah ${attempts.length} percobaan: ${msg}`);
   await save().catch(() => {});
   return res.status(status).json({ error: msg, message: msg, attempts });
